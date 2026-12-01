@@ -2,6 +2,17 @@
 
 This file documents any relevant changes done to ViUR-core since version 3.
 
+## [3.9.7]
+
+- build: scripts/release.sh for minor release management
+- fix(db): build `__key__ IN` as `Or` of equality filters (#1838)
+- fix(db): keep `exclude_from_indexes` when reading entities from the memcache (#1839)
+- fix: `File.set_image_meta` retries forever on images above Pillow's pixel limit (#1842)
+- fix: Loosen `gunicorn` range to allow 27 (#1827)
+- fix: Pass `counter_offset` as keyword to `TOTP.at()` for pyotp >= 2.11 (#1844)
+- fix: Prevent endless recursion in `ConfigType.__repr__` (#1828)
+- fix: Typo in `no_ssl_check_urls` path (#1843)
+
 ## [3.9.6]
 
 - feat: translate `AddressRelSkel` bone descriptions via i18n (#1822)
