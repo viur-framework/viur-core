@@ -983,14 +983,14 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
 
         if valid_window:
             for offset in range(timedrift - valid_window, timedrift + valid_window + 1):
-                token = str(totp.at(for_time, offset))
+                token = str(totp.at(for_time, counter_offset=offset))
                 # logging.debug(f"TimeBasedOTP:verify: {offset=}, {otp=}, {token=}")
                 if hmac.compare_digest(otp, token):
                     return offset
 
             return None
 
-        return 0 if hmac.compare_digest(otp, str(totp.at(for_time, timedrift))) else None
+        return 0 if hmac.compare_digest(otp, str(totp.at(for_time, counter_offset=timedrift))) else None
 
     # FIXME: VIUR4 rename
     def updateTimeDrift(self, user_key: db.Key, idx: float) -> None:
