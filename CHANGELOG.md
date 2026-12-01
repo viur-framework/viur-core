@@ -2,6 +2,11 @@
 
 This file documents any relevant changes done to ViUR-core since version 3.
 
+## [3.8.45]
+
+- fix: Pass `counter_offset` as keyword to `TOTP.at()` for pyotp >= 2.11 (#1844)
+- fix: Loosen `gunicorn` range to allow 27 (#1827)
+
 ## [3.8.44]
 
 - fix: Match `redirect_whitelist` patterns per URL component (#1826)
