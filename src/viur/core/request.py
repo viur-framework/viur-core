@@ -395,9 +395,11 @@ class Router:
                 raise
             self.response.status = f"{e.status} {e.name}"
             url = e.url
-            url = unquote(url)  # decode first
-            # safe = https://url.spec.whatwg.org/#url-path-segment-string
-            url = quote(url, encoding="utf-8", safe="!$&'()*+,-./:;=?@_~#")  # re-encode all in utf-8
+            # Keep existing escapes: decoding them would turn an encoded "%2B" or "%26" in a query value
+            # into "+" (a space) or "&" (a parameter separator). Encode a "%" that does not start an escape.
+            url = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", url)
+            # safe = https://url.spec.whatwg.org/#url-path-segment-string, plus "%" for the existing escapes
+            url = quote(url, encoding="utf-8", safe="!$%&'()*+,-./:;=?@_~#")  # encode the rest in utf-8
             if url.startswith(('.', '/')):
                 url = str(urljoin(self.request.url, url))
             self.response.headers['Location'] = url
