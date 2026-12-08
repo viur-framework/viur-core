@@ -301,9 +301,10 @@ def _build_property_filters(key: str, op: str, value: t.Any) -> list[datastore.q
         Native operators result in exactly one filter; any other operator with a list value
         results in one filter per element (multi equal filters).
 
-        ``__key__ IN`` is the exception: google-cloud-datastore accepts only a single
-        :class:`Key` as value of a ``__key__`` filter (``PropertyFilter.__init__``), so the
-        key list becomes an :class:`~google.cloud.datastore.query.Or` of ``__key__ =`` filters.
+        ``__key__ IN`` is the exception: google-cloud-datastore before 2.27.2 accepts only a
+        single :class:`Key` as value of a ``__key__`` filter (``PropertyFilter.__init__``), so the
+        key list becomes an :class:`~google.cloud.datastore.query.Or` of ``__key__ =`` filters,
+        which works with every version.
     """
     if key == KEY_SPECIAL_PROPERTY and op == "IN":
         return [datastore.query.Or([
