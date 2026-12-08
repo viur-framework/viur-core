@@ -32,7 +32,9 @@ import time
 import typing as t
 
 from deprecated.sphinx import deprecated
+from google.api_core.exceptions import AlreadyExists, NotFound
 from google.cloud import datastore, exceptions
+from google.cloud.datastore_v1.types import datastore as _datastore_pb2
 
 from .overrides import entity_from_protobuf, key_from_protobuf
 from .types import KEY_SPECIAL_PROPERTY, Entity, Key, QueryDefinition, SortOrder, current_db_access_log
@@ -151,15 +153,27 @@ def Get(keys: t.Union[Key, t.List[Key]]) -> t.Union[t.List[Entity], Entity, None
     return get(keys)
 
 
-def put(entities: t.Union[Entity, t.List[Entity]]):
+def put(entities: t.Union[Entity, t.List[Entity]], *, create: bool = True, update: bool = True):
     """
     Save an entity in the Cloud Datastore.
     Also ensures that no string-key with a digit-only name can be used.
 
     A list of entities is written in one commit and therefore atomically, however long it is.
 
+    By default, an entity is created or replaced (``upsert``). With ``create=False``, only entities that already
+    exist are replaced (``update``); with ``update=False``, only entities that don't exist yet are created
+    (``insert``). If one entity of a list fails this, none of them is written.
+
     :param entities: The entities to be saved to the datastore.
+    :param create: Whether entities that don't exist yet may be created.
+    :param update: Whether entities that already exist may be replaced.
+    :raises ValueError: If both *create* and *update* are False, or *create* is False for an entity with a partial key.
+    :raises NotFound: If *create* is False and an entity does not exist.
+    :raises AlreadyExists: If *update* is False and an entity already exists.
     """
+    if not (create and update):
+        return _put_restricted(entities, create=create, update=update)
+
     _write_to_access_log(entities)
 
     # Cache only after the datastore accepted the write: a failed write must not
@@ -180,6 +194,70 @@ def put(entities: t.Union[Entity, t.List[Entity]]):
     _mark_as_outdated(entities)
     cache.put(entities)
     return res
+
+
+class _MutationBatch(datastore.Batch):
+    """
+    A batch that writes entities with a complete key as ``insert`` or ``update`` mutation instead of ``upsert``.
+
+    google-cloud-datastore has no public way to choose the mutation, so this overrides the private method that creates
+    it; tests/test_db_put_modes.py checks that it still takes effect.
+    """
+
+    def __init__(self, client: datastore.Client, operation: t.Literal["insert", "update"]):
+        super().__init__(client)
+        self._operation = operation
+
+    def _add_complete_key_entity_pb(self):
+        mutation = _datastore_pb2.Mutation()
+        self._mutations.append(mutation)
+        return getattr(mutation, self._operation)
+
+
+def _write_mutations(entities: list[Entity], operation: t.Literal["insert", "update"]) -> None:
+    """Writes *entities* in one commit as *operation* mutations; the datastore rejects the commit as a whole."""
+    batch = _MutationBatch(__client__, operation)
+    batch.begin()
+    for entity in entities:
+        batch.put(entity)
+    batch.commit()
+
+
+def _put_restricted(entities: t.Union[Entity, t.List[Entity]], *, create: bool, update: bool) -> None:
+    """The part of :func:`put` for ``insert`` (``update=False``) and ``update`` (``create=False``)."""
+    if not (create or update):
+        raise ValueError("put() needs at least one of create and update")
+
+    entity_list = [entities] if isinstance(entities, Entity) else list(entities)
+    if not create and any(entity.key.is_partial for entity in entity_list):
+        raise ValueError("An entity with a partial key can only be created")
+
+    if __client__.current_transaction:
+        # The transaction sends its mutations only on commit. Check here, so the caller gets the error right away;
+        # the lookup goes through the transaction (not the cache), so the check is part of it.
+        existing = {
+            str(entity.key)
+            for entity in __client__.get_multi([entity.key for entity in entity_list if not entity.key.is_partial])
+        }
+        for entity in entity_list:
+            if not create and str(entity.key) not in existing:
+                raise NotFound(f"{entity.key} does not exist")
+            if not update and str(entity.key) in existing:
+                raise AlreadyExists(f"{entity.key} already exists")
+
+        put(entities)
+        return
+
+    _write_to_access_log(entities)
+    try:
+        _write_mutations(entity_list, "update" if not create else "insert")
+    finally:
+        # Drop the cache entries instead of writing them: a delete running between this write and a cache write
+        # would otherwise be undone in the cache.
+        cache.delete([entity.key for entity in entity_list if not entity.key.is_partial])
+
+    if conf.debug.trace_queries:
+        logging.info(f"db.put: {'updated' if not create else 'inserted'} {len(entity_list)} entities")
 
 
 @deprecated(version="3.8.0", reason="Use 'db.put' instead")
@@ -249,6 +327,9 @@ def run_in_transaction(func: t.Callable, *args, **kwargs) -> t.Any:
                 with __client__.transaction():
                     res = func(*args, **kwargs)
                     break
+
+            except AlreadyExists:
+                raise  # put(update=False) of an existing entity: an error of the caller, not a conflict to retry
 
             except exceptions.Conflict:
                 if i + 1 >= conf.db.transaction_attempts:
