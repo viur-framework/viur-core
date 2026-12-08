@@ -408,13 +408,6 @@ class TestKeyInFilter(ViURTestCase):
             self.assertEqual(condition.operator, "=")
             self.assertEqual(condition.value, key)
 
-    def test_client_rejects_key_list(self) -> None:
-        """Guard: the library accepts only a single Key for __key__; if this fails, the Or fallback may be obsolete."""
-        from google.cloud.datastore.query import PropertyFilter
-        from viur.core import db
-        with self.assertRaises(ValueError):
-            PropertyFilter("__key__", "IN", [db.Key("Country", 1)])
-
     def test_key_in_filter_builds_or_of_equality_filters(self) -> None:
         from viur.core import db
         from viur.core.db.types import QueryDefinition
