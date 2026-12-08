@@ -1,4 +1,4 @@
-"""Tests for the error rendering of :class:`viur.core.request.Router`.
+"""Tests for the error rendering and the redirects of :class:`viur.core.request.Router`.
 
 The router is driven through a real WSGI environ; only the session (which would hit the
 datastore) and the main app are replaced by stand-ins.
@@ -16,7 +16,7 @@ import webob
 from abstract import ViURTestCase
 
 
-class TestRouterErrorFormat(ViURTestCase):
+class RouterTestCase(ViURTestCase):
     def setUp(self) -> None:
         super().setUp()
         from viur.core.config import conf
@@ -59,6 +59,8 @@ class TestRouterErrorFormat(ViURTestCase):
         from viur.core.request import Router
         return Router(webob.Request.blank(path, base_url="https://localhost").environ).response
 
+
+class TestRouterErrorFormat(RouterTestCase):
     def assertJsonError(self, response: webob.Response, status: int) -> None:
         self.assertEqual(status, response.status_code)
         self.assertEqual("application/json", response.content_type)
@@ -106,3 +108,42 @@ class TestRouterErrorFormat(ViURTestCase):
         from viur.core.config import conf
         conf.request_preprocessor = lambda path: path.replace("json/", "", 1)
         self.assertHtmlError(self._request("/json/unknown"), 404)
+
+
+class TestRouterRedirect(RouterTestCase):
+    def _location(self, target: str) -> str:
+        from viur.core import errors
+        from viur.core.config import conf
+
+        def preprocessor(path: str) -> str:
+            raise errors.Redirect(target)
+
+        conf.request_preprocessor = preprocessor
+        response = self._request("/")
+        self.assertEqual(303, response.status_code)
+        return response.headers["Location"]
+
+    def test_encodes_non_ascii_in_utf8(self):
+        self.assertEqual("https://localhost/gr%C3%B6%C3%9Fe?farbe=wei%C3%9F", self._location("/größe?farbe=weiß"))
+
+    def test_encodes_spaces(self):
+        self.assertEqual("https://localhost/a%20b?q=c%20d", self._location("/a b?q=c d"))
+
+    def test_keeps_safe_characters(self):
+        url = "https://example.com/path/x?a=1&b=2+3&c=(x)*!~'$,;:@#section"
+        self.assertEqual(url, self._location(url))
+
+    def test_keeps_encoded_query_values(self):
+        self.assertEqual("https://localhost/list/?gclid=a%2Bb", self._location("/list/?gclid=a%2Bb"))
+        self.assertEqual("https://localhost/list/?q=a%26b%3Dc", self._location("/list/?q=a%26b%3Dc"))
+
+    def test_keeps_encoded_path_segments(self):
+        self.assertEqual("https://localhost/file/a%2Fb/c%3Fd", self._location("/file/a%2Fb/c%3Fd"))
+
+    def test_does_not_double_encode(self):
+        self.assertEqual("https://localhost/gr%C3%B6%C3%9Fe", self._location("/gr%C3%B6%C3%9Fe"))
+        self.assertEqual("https://localhost/a%20b", self._location("/a%20b"))
+
+    def test_encodes_literal_percent(self):
+        self.assertEqual("https://localhost/sale?discount=100%25", self._location("/sale?discount=100%"))
+        self.assertEqual("https://localhost/sale?discount=50%25off", self._location("/sale?discount=50%off"))
