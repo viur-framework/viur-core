@@ -89,7 +89,7 @@ class LoginKey(UserPrimaryAuthentication):
     @skey()
     def login(self, *, key: str, **kwargs):
         if current.user.get():
-            return self._user_module.render.loginSucceeded()
+            return self._user_module.render.render("login_success", self._user_module.getCurrentUser())
 
         self.loginRateLimit.assertQuotaIsAvailable()
 
