@@ -5,6 +5,7 @@ from . import cache
 from .config import conf as config
 from .query import Query
 # new exports for 3.8
+from google.api_core.exceptions import AlreadyExists, NotFound
 from .transport import (
     allocate_ids,
     AllocateIDs,
@@ -83,6 +84,8 @@ __all__ = [
     "put",
     "delete",
     "MAX_LOOKUP_KEYS",
+    "AlreadyExists",
+    "NotFound",
     "is_in_transaction",
     "run_in_transaction",
     "count",
