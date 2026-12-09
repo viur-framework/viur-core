@@ -646,8 +646,8 @@ class Router:
                 and not conf.instance.is_dev_server:
             raise errors.PreconditionFailed("You must use SSL to access this resource!")
 
-        # Check for @force_post flag
-        if not self.isPostRequest and caller.methods == ("POST",):
+        # Check for @force_post flag; a CORS preflight (OPTIONS) is answered below without calling the method
+        if not self.isPostRequest and self.method != "options" and caller.methods == ("POST",):
             raise errors.MethodNotAllowed("You must use POST to access this resource!")
 
         # Check if this request should bypass the caches
