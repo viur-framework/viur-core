@@ -147,3 +147,9 @@ class TestRouterRedirect(RouterTestCase):
     def test_encodes_literal_percent(self):
         self.assertEqual("https://localhost/sale?discount=100%25", self._location("/sale?discount=100%"))
         self.assertEqual("https://localhost/sale?discount=50%25off", self._location("/sale?discount=50%off"))
+
+
+class TestRouterInvalidQueryString(RouterTestCase):
+    def test_invalid_utf8_is_bad_request(self):
+        self.assertEqual(400, self._request("/json/unknown?a=%FF").status_code)
+        self.assertEqual(400, self._request("/json/unknown?custom_size=false%C0%A7%C0%A2").status_code)
