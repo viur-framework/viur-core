@@ -194,3 +194,50 @@ class TestConcurrentCompute(ViURTestCase):
 
         self.assertEqual(5, DemoSkel()["value"])
         self.assertIs(False, seen.get("marked"), "the mark was still held while unserializing the raw value")
+
+
+class TestLifetimeComputeOnUnwrittenEntity(ViURTestCase):
+    """A lifetime-computed bone read while its entity is being written for the first time.
+
+    ``Skeleton.write()`` allocates the key and assigns ``dbEntity`` before the bones are
+    serialized, so the bone sees a key, but ``db.get()`` finds no entity yet.
+    """
+
+    def _skel(self):
+        from viur.core import db
+
+        class FakeSkel:
+            skeletonCls = object
+            renderPreparation = None
+            _cascade_deletion = False
+
+            def __init__(self):
+                self.accessedValues = {}
+                self.dbEntity = {"name": "new"}
+
+            def __getitem__(self, key):
+                assert key == "key"
+                return db.Key("test", 4711)
+
+        return FakeSkel()
+
+    def _bone(self):
+        from datetime import timedelta
+        from viur.core.bones import BaseBone
+        from viur.core.bones.base import Compute, ComputeInterval, ComputeMethod
+        interval = ComputeInterval(ComputeMethod.Lifetime, timedelta(hours=1))
+        return BaseBone(compute=Compute(lambda: "computed", interval))
+
+    def test_value_is_computed_without_persisting(self):
+        from unittest import mock
+        bone, skel = self._bone(), self._skel()
+
+        with (
+            mock.patch("viur.core.bones.base.db.get", return_value=None),
+            mock.patch("viur.core.bones.base.db.is_in_transaction", return_value=True),
+            mock.patch("viur.core.bones.base.db.put") as put,
+        ):
+            self.assertTrue(bone.unserialize_compute(skel, "value"))
+
+        self.assertEqual("computed", skel.accessedValues["value"])
+        put.assert_not_called()

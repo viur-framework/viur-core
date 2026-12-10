@@ -1174,7 +1174,7 @@ class BaseBone(object):
                 if skel["key"] and skel.dbEntity:
                     if issubclass(skel.skeletonCls, RefSkel):  # we have a ref skel we must load the complete Entity
                         db_obj = db.get(skel["key"])
-                        last_update = db_obj.get(f"_viur_compute_{name}_")
+                        last_update = db_obj.get(f"_viur_compute_{name}_") if db_obj else None
                     else:
                         last_update = skel.dbEntity.get(f"_viur_compute_{name}_")
                         skel.accessedValues[f"_viur_compute_{name}_"] = last_update or now
@@ -1184,7 +1184,9 @@ class BaseBone(object):
                         skel.accessedValues[name] = value = self._compute(skel, name)
 
                         def transact():
-                            db_obj = db.get(skel["key"])
+                            # The key is allocated before the entity is written; the write stores the value then
+                            if not (db_obj := db.get(skel["key"])):
+                                return
                             db_obj[f"_viur_compute_{name}_"] = now
                             db_obj[name] = value
                             db.put(db_obj)
