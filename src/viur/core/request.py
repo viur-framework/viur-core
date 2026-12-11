@@ -547,8 +547,13 @@ class Router:
             (and with which parameters)
         """
 
+        try:
+            params = self.request.params
+        except UnicodeDecodeError:  # webob decodes the query string strictly
+            raise errors.BadRequest("Invalid query string") from None
+
         # Prevent Hash-collision attacks
-        if len(self.request.params) > conf.max_post_params_count:
+        if len(params) > conf.max_post_params_count:
             raise errors.BadRequest(
                 f"Too many arguments supplied, exceeding maximum"
                 f" of {conf.max_post_params_count} allowed arguments per request"
@@ -558,7 +563,7 @@ class Router:
         if param_filter and not callable(param_filter):
             raise ValueError(f"""{param_filter=} is not callable""")
 
-        for key, value in self.request.params.items():
+        for key, value in params.items():
             try:
                 key = unicodedata.normalize("NFC", key)
                 value = unicodedata.normalize("NFC", value)
@@ -646,8 +651,8 @@ class Router:
                 and not conf.instance.is_dev_server:
             raise errors.PreconditionFailed("You must use SSL to access this resource!")
 
-        # Check for @force_post flag
-        if not self.isPostRequest and caller.methods == ("POST",):
+        # Check for @force_post flag; a CORS preflight (OPTIONS) is answered below without calling the method
+        if not self.isPostRequest and self.method != "options" and caller.methods == ("POST",):
             raise errors.MethodNotAllowed("You must use POST to access this resource!")
 
         # Check if this request should bypass the caches
