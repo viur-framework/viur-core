@@ -147,3 +147,34 @@ class TestRouterRedirect(RouterTestCase):
     def test_encodes_literal_percent(self):
         self.assertEqual("https://localhost/sale?discount=100%25", self._location("/sale?discount=100%"))
         self.assertEqual("https://localhost/sale?discount=50%25off", self._location("/sale?discount=50%off"))
+
+
+class TestRouterForcePost(RouterTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        from viur.core.config import conf
+        from viur.core.decorators import exposed, force_post
+
+        self.calls = []
+
+        @exposed
+        @force_post
+        def action():
+            self.calls.append("action")
+            return "done"
+
+        conf.main_resolver = {"action": action}
+
+    def _send(self, method: str) -> webob.Response:
+        from viur.core.request import Router
+        return Router(webob.Request.blank("/action", method=method, base_url="https://localhost").environ).response
+
+    def test_get_is_rejected(self):
+        self.assertEqual(self._send("GET").status_int, 405)
+        self.assertEqual(self.calls, [])
+
+    def test_options_preflight_is_answered_without_calling_the_method(self):
+        response = self._send("OPTIONS")
+        self.assertEqual(response.status_int, 204)
+        self.assertEqual(response.headers["Allow"], "POST")
+        self.assertEqual(self.calls, [])
