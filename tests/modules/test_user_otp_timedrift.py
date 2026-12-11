@@ -38,7 +38,7 @@ class TestUpdateTimeDrift(ViURTestCase):
             self.enterContext(patch)
 
         self.otp = object.__new__(TimeBasedOTP)
-        self.otp._user_module = mock.Mock(baseSkel=TranslationSkel)
+        self.otp._user_module = mock.Mock(skel=TranslationSkel)
 
     def put(self, entity):
         if entity.key == self.key:
