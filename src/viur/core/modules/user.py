@@ -1013,14 +1013,13 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
             :param user_key: For which user should the update occour
             :param idx: How many steps before/behind was that token
         """
-        if user_skel := self._user_module.skel().read(user_key):
-            if otp_skel := self._get_otptoken(user_skel):
-                otp_skel.patch(
-                    {
-                        "+otp_timedrift": min(max(0.1 * idx, -0.3), 0.3)
-                    },
-                    update_relations=False,
-                )
+        self._user_module.baseSkel().patch(
+            {
+                "+otp_timedrift": min(max(0.1 * idx, -0.3), 0.3)
+            },
+            key=user_key,
+            update_relations=False,
+        )
 
 
 class AuthenticatorOTP(UserSecondFactorAuthentication):
