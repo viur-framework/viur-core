@@ -977,6 +977,13 @@ class Conf(ConfigType):
     max_post_params_count: int = 250
     """Upper limit of the amount of parameters we accept per request. Prevents Hash-Collision-Attacks"""
 
+    max_error_header_length: int | None = 500
+    """
+    Upper limit of the length of the ``x-viur-error`` response header, longer descriptions get cut off.
+    The description often quotes client input, and App Engine Standard answers with a 502 once all
+    response headers together exceed 8 KB. ``None`` disables the limit.
+    """
+
     param_filter_function: t.Callable[[str, str], bool] = lambda _, key, value: key.startswith("_")
     """
     Function which decides if a request parameter should be used or filtered out.

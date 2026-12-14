@@ -30,6 +30,34 @@ from viur.core.tasks import _appengineServiceIPs
 
 TEMPLATE_STYLE_KEY = "style"
 
+# Printable ASCII except "%", which the x-viur-error header keeps readable. Everything else gets
+# percent-encoded: gunicorn rejects a response with a header value beyond Latin-1, and App Engine
+# drops a header with Latin-1 characters.
+ERROR_HEADER_SAFE_CHARS = "".join(chr(code) for code in range(0x20, 0x7f) if chr(code) != "%")
+
+
+def encode_error_header(descr: str) -> str:
+    """Encode an error description for the ``x-viur-error`` response header.
+
+    The result is printable ASCII; clients decode it with ``decodeURIComponent()`` or
+    ``urllib.parse.unquote()``. A value longer than :attr:`conf.max_error_header_length` is cut
+    at a character boundary and ends with ``...``, so it still decodes.
+
+    :param descr: Description of the :class:`errors.HTTPException`.
+    """
+    value = quote(descr, safe=ERROR_HEADER_SAFE_CHARS, encoding="utf-8")
+    if not (max_length := conf.max_error_header_length) or len(value) <= max_length:
+        return value
+
+    budget = max(max_length - 3, 0)
+    parts = []
+    for char in descr:
+        encoded = quote(char, safe=ERROR_HEADER_SAFE_CHARS, encoding="utf-8")
+        if (budget := budget - len(encoded)) < 0:
+            break
+        parts.append(encoded)
+    return f"{''.join(parts)}..."
+
 
 class RequestValidator(ABC):
     """
@@ -414,7 +442,7 @@ class Router:
                 self.response.status = f"{e.status} {e.name}"
                 # Set machine-readable x-viur-error response header in case there is an exception description.
                 if e.descr:
-                    self.response.headers["x-viur-error"] = e.descr.replace("\n", "")
+                    self.response.headers["x-viur-error"] = encode_error_header(e.descr)
             else:
                 self.response.status = 500
                 logging.error("ViUR has caught an unhandled exception!")

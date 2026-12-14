@@ -8,8 +8,10 @@ Anything from :mod:`viur.core` is imported inside the test methods, not at modul
 :mod:`viur.core.config` resolves the project id while it is being imported.
 """
 import json
+import re
 import types
 from unittest import mock
+from urllib.parse import unquote
 
 import webob
 
@@ -147,6 +149,67 @@ class TestRouterRedirect(RouterTestCase):
     def test_encodes_literal_percent(self):
         self.assertEqual("https://localhost/sale?discount=100%25", self._location("/sale?discount=100%"))
         self.assertEqual("https://localhost/sale?discount=50%25off", self._location("/sale?discount=50%off"))
+
+
+class TestRouterErrorHeader(RouterTestCase):
+    # gunicorn rejects a header value beyond Latin-1, and App Engine drops one with Latin-1,
+    # so only printable ASCII gets through.
+    PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]*")
+
+    def _error_header(self, descr: str) -> str:
+        from viur.core import errors
+        from viur.core.config import conf
+
+        def preprocessor(path: str) -> str:
+            raise errors.BadRequest(descr)
+
+        conf.request_preprocessor = preprocessor
+        response = self._request("/json/unknown")
+        self.assertEqual(400, response.status_code)
+        header = response.headers["x-viur-error"]
+        self.assertTrue(self.PRINTABLE_ASCII.fullmatch(header), header)
+        return header
+
+    def test_keeps_a_plain_description(self):
+        self.assertEqual("Invalid value 'a b' for parameter key", self._error_header(
+            "Invalid value 'a b' for parameter key"))
+
+    def test_encodes_latin_1_characters(self):
+        header = self._error_header("Ung\u00fcltige Gr\u00f6\u00dfe")
+        self.assertEqual("Ung%C3%BCltige Gr%C3%B6%C3%9Fe", header)
+        self.assertEqual("Ung\u00fcltige Gr\u00f6\u00dfe", unquote(header))
+
+    def test_encodes_characters_beyond_latin_1(self):
+        header = self._error_header("Invalid filename 'Plan \u2013 5 \u20ac.jpeg'")
+        self.assertEqual("Invalid filename 'Plan %E2%80%93 5 %E2%82%AC.jpeg'", header)
+
+    def test_encodes_control_characters(self):
+        header = self._error_header("first\nsecond\r\x00\x7f\ufffd")
+        self.assertEqual("first%0Asecond%0D%00%7F%EF%BF%BD", header)
+        self.assertEqual("first\nsecond\r\x00\x7f\ufffd", unquote(header))
+
+    def test_encodes_a_literal_percent(self):
+        header = self._error_header("Discount 50%E2 off")
+        self.assertEqual("Discount 50%25E2 off", header)
+        self.assertEqual("Discount 50%E2 off", unquote(header))
+
+    def test_keeps_a_description_at_the_limit(self):
+        self.assertEqual("a" * 500, self._error_header("a" * 500))
+
+    def test_cuts_a_long_description(self):
+        self.assertEqual("a" * 497 + "...", self._error_header("a" * 501))
+
+    def test_cuts_at_a_character_boundary(self):
+        header = self._error_header("\u2013" * 100)
+        self.assertEqual("%E2%80%93" * 55 + "...", header)
+        self.assertEqual("\u2013" * 55, unquote(header[:-3]))
+
+    def test_limit_is_configurable(self):
+        from viur.core.config import conf
+        with mock.patch.object(conf, "max_error_header_length", 10):
+            self.assertEqual("abcdefg...", self._error_header("abcdefghijk"))
+        with mock.patch.object(conf, "max_error_header_length", None):
+            self.assertEqual("a" * 2000, self._error_header("a" * 2000))
 
 
 class TestRouterInvalidQueryString(RouterTestCase):
