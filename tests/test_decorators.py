@@ -64,6 +64,52 @@ class TestForcePostDecorator(ViURTestCase):
         self.assertIn("POST", my_func.methods)
         self.assertNotIn("GET", my_func.methods)
 
+    def test_without_params_called_with_parentheses(self):
+        from viur.core.decorators import force_post
+
+        @force_post()
+        def my_func():
+            return "ok"
+
+        self.assertEqual(("POST",), my_func.methods)
+
+    def _call_with_params(self, func, method: str, query: dict = None, body: dict = None):
+        import urllib.parse
+        import webob
+        from viur.core import current
+
+        request = mock.MagicMock()
+        request.request = webob.Request.blank(
+            f"/my_func?{urllib.parse.urlencode(query or {})}", method=method, POST=body if method == "POST" else None
+        )
+        current.request.set(request)
+        return func(**request.request.params)
+
+    def test_params_are_refused_in_the_query_string(self):
+        from viur.core import errors
+        from viur.core.decorators import force_post
+
+        @force_post(params=("name", "password"))
+        def my_func(name=None, password=None, other=None):
+            return "ok"
+
+        # the method itself remains callable by any http method
+        self.assertIn("GET", my_func.methods)
+
+        for method in ("GET", "POST"):
+            with self.subTest(method=method), self.assertRaises(errors.BadRequest):
+                self._call_with_params(my_func, method, query={"password": "secret"})
+
+    def test_params_are_accepted_in_the_body(self):
+        from viur.core.decorators import force_post
+
+        @force_post(params="password")
+        def my_func(name=None, password=None, other=None):
+            return password
+
+        self.assertEqual("secret", self._call_with_params(my_func, "POST", {"other": "1"}, {"password": "secret"}))
+        self.assertIsNone(self._call_with_params(my_func, "GET", {"name": "user"}))
+
 
 class TestForceSslDecorator(ViURTestCase):
 

@@ -59,13 +59,35 @@ def force_ssl(func: t.Callable) -> Method:
     return func
 
 
-def force_post(func: t.Callable) -> Method:
+def force_post(func: t.Callable = None, *, params: t.Iterable[str] = ()) -> Method:
     """
     Decorator, which enforces usage of a http post request.
+
+    :param params: Enforces only these parameters to be sent in the body of a http post request, while the method
+        itself remains callable by any http method. Any of them in the query string of the URL is refused with
+        HTTP error 400 - Bad Request, also for a post request.
     """
-    func = Method.ensure(func)
-    func.methods = ("POST",)
-    return func
+    params = (params, ) if isinstance(params, str) else tuple(params)
+
+    def validate(args, kwargs, varargs, varkwargs):
+        # The router passes parameters of the query string and of the body likewise
+        if (request := current.request.get()) and (found := sorted(set(params).intersection(request.request.GET))):
+            raise errors.BadRequest(f"Parameter {', '.join(map(repr, found))} must be sent in the body of a POST")
+
+    def decorator(func):
+        meth = Method.ensure(func)
+
+        if params:
+            meth.guards.append(validate)
+        else:
+            meth.methods = ("POST",)
+
+        return meth
+
+    if func is None:
+        return decorator
+
+    return decorator(func)
 
 
 def access(
