@@ -12,9 +12,9 @@ copy is renewed), `getUniquePropertyIndexValues`, and the query rewriting hooks
 
 Configuration is the actual seam: `kind`, `module`, `refKeys`, `parentKeys`,
 `using`, `update_level`, `consistency`, `format`. `update_level` may be a
-callable taking `skel` and/or `bone` (`get_update_level`), so the level can
-depend on the state of the referencing skeleton. `updateLevel` is the
-deprecated name of the parameter and attribute.
+callable taking any of `skel`, `bone` and `name` (`get_update_level`), so the
+level can depend on the state of the referencing skeleton. `updateLevel` is
+the deprecated name of the parameter and attribute.
 
 ## Rules
 - Filter and sort only by bones listed in `refKeys` (`<bone>.dest.*`), in
@@ -32,8 +32,8 @@ deprecated name of the parameter and attribute.
 - Leave `update_level` at `Always` for indexed bones. `update_relations`
   filters on `viur_relational_updateLevel = Always`, so copies of every other
   level are never renewed by the task at all.
-- Read the effective level only through `get_update_level(skel)`, never from
-  `update_level` directly: it may be a callable. The level is stored per
+- Read the effective level only through `get_update_level(skel, name)`, never
+  from `update_level` directly: it may be a callable. The level is stored per
   `viur-relations` entity when the referencing skeleton is written, so a level
   that changes with the skeleton's state takes effect on its next write.
 - An unknown `kind` is only caught at startup: `setSystemInitialized` turns the

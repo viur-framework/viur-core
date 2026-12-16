@@ -317,7 +317,7 @@ class RelationalBone(BaseBone):
         warnings.warn("updateLevel is deprecated, please use update_level", DeprecationWarning, stacklevel=2)
         self.update_level = value
 
-    def get_update_level(self, skel: "SkeletonInstance") -> RelationalUpdateLevel:
+    def get_update_level(self, skel: "SkeletonInstance", name: str) -> RelationalUpdateLevel:
         """
         Returns the update level that applies to the relations of the given skeleton.
 
@@ -327,6 +327,7 @@ class RelationalBone(BaseBone):
 
             - skel: The skeleton the relations belong to.
             - bone: This bone.
+            - name: The name of this bone in ``skel``.
 
         It is evaluated whenever the relations of the skeleton are written, and on every
         :meth:`refresh`. ``update_relations`` only refreshes skeletons whose relations were
@@ -345,6 +346,7 @@ class RelationalBone(BaseBone):
             )
 
         :param skel: The skeleton the relations belong to.
+        :param name: The name of this bone in ``skel``.
         :return: The update level for the relations of ``skel``.
         """
         if not callable(self.update_level):
@@ -358,6 +360,9 @@ class RelationalBone(BaseBone):
 
         if "bone" in parameters:
             args["bone"] = self
+
+        if "name" in parameters:
+            args["name"] = name
 
         return self.update_level(**args)
 
@@ -572,11 +577,12 @@ class RelationalBone(BaseBone):
         """
         viur_src_kind = key.kind
         viur_src_property = boneName
-        update_level = self.get_update_level(skel)
 
         # Hack for RelationalBones in containers (like RecordBones)
         if "." in boneName:
             _, boneName = boneName.rsplit(".", 1)  # bone name to fummel out of the skeleton (again...)
+
+        update_level = self.get_update_level(skel, boneName)
 
         if not skel[boneName]:
             values = []
@@ -621,7 +627,7 @@ class RelationalBone(BaseBone):
             entity["viur_src_property"] = viur_src_property
             entity["viur_dest_kind"] = self.kind
             entity["viur_delayed_update_tag"] = now
-            entity["viur_relational_updateLevel"] = update_level.value
+            entity["viur_relational_updateLevel"] = update_level.value  # VIUR4: Rename in viur-relations to snake_case
             entity["viur_relational_consistency"] = self.consistency.value
             # Store expanded bone names, not raw refKeys patterns.
             # refKeys may contain fnmatch wildcards (e.g. "delivery_time_*" matching
@@ -1134,7 +1140,7 @@ class RelationalBone(BaseBone):
         :param SkeletonInstance skel: The skeleton containing the bone to be refreshed.
         :param str boneName: The name of the bone to be refreshed.
         """
-        if not skel[name] or self.get_update_level(skel) == RelationalUpdateLevel.OnValueAssignment:
+        if not skel[name] or self.get_update_level(skel, name) == RelationalUpdateLevel.OnValueAssignment:
             return
 
         for _, _, value in self.iter_bone_value(skel, name):

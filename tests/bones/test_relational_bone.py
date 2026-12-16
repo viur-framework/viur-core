@@ -114,13 +114,13 @@ class TestRelationalBoneUpdateLevel(ViURTestCase):
         from viur.core.bones.relational import RelationalUpdateLevel
 
         bone = RelationalBone(kind="dest_kind", update_level=RelationalUpdateLevel.OnRebuildSearchIndex)
-        self.assertIs(bone.get_update_level({}), RelationalUpdateLevel.OnRebuildSearchIndex)
+        self.assertIs(bone.get_update_level({}, "relation"), RelationalUpdateLevel.OnRebuildSearchIndex)
 
     def test_default_level_is_always(self):
         from viur.core.bones import RelationalBone
         from viur.core.bones.relational import RelationalUpdateLevel
 
-        self.assertIs(RelationalBone(kind="dest_kind").get_update_level({}), RelationalUpdateLevel.Always)
+        self.assertIs(RelationalBone(kind="dest_kind").get_update_level({}, "relation"), RelationalUpdateLevel.Always)
 
     def test_callable_receives_only_declared_parameters(self):
         from viur.core.bones import RelationalBone
@@ -137,16 +137,24 @@ class TestRelationalBoneUpdateLevel(ViURTestCase):
             calls.append(bone)
             return RelationalUpdateLevel.Always
 
+        def by_all(name, bone, skel):
+            calls.append((name, bone, skel))
+            return RelationalUpdateLevel.Always
+
         bone = RelationalBone(kind="dest_kind", update_level=by_skel)
-        self.assertIs(bone.get_update_level(skel), RelationalUpdateLevel.OnValueAssignment)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.OnValueAssignment)
         self.assertEqual(calls, [skel])
 
         bone = RelationalBone(kind="dest_kind", update_level=by_bone)
-        self.assertIs(bone.get_update_level(skel), RelationalUpdateLevel.Always)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.Always)
         self.assertIs(calls[-1], bone)
 
+        bone = RelationalBone(kind="dest_kind", update_level=by_all)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.Always)
+        self.assertEqual(calls[-1], ("relation", bone, skel))
+
         bone = RelationalBone(kind="dest_kind", update_level=lambda: RelationalUpdateLevel.OnRebuildSearchIndex)
-        self.assertIs(bone.get_update_level(skel), RelationalUpdateLevel.OnRebuildSearchIndex)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.OnRebuildSearchIndex)
 
     def test_invalid_level_is_rejected(self):
         from viur.core.bones import RelationalBone
