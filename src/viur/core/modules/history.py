@@ -42,7 +42,7 @@ class HistorySkel(Skeleton):
     )
 
     user = UserBone(
-        updateLevel=RelationalUpdateLevel.OnValueAssignment,
+        update_level=RelationalUpdateLevel.OnValueAssignment,
         searchable=True,
     )
 

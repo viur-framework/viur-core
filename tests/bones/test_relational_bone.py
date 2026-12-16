@@ -99,3 +99,134 @@ class TestRelationalBoneShortkeys(ViURTestCase):
 
         self.assertIs(value, stale)
         self.assertEqual(errors, [])
+
+
+class TestRelationalBoneUpdateLevel(ViURTestCase):
+    """``update_level`` is a static :class:`RelationalUpdateLevel` or a callable deciding it per skeleton."""
+
+    def _frozen_level(self, skel):
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        return RelationalUpdateLevel.OnValueAssignment if skel["is_frozen"] else RelationalUpdateLevel.Always
+
+    def test_static_level(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        bone = RelationalBone(kind="dest_kind", update_level=RelationalUpdateLevel.OnRebuildSearchIndex)
+        self.assertIs(bone.get_update_level({}, "relation"), RelationalUpdateLevel.OnRebuildSearchIndex)
+
+    def test_default_level_is_always(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        self.assertIs(RelationalBone(kind="dest_kind").get_update_level({}, "relation"), RelationalUpdateLevel.Always)
+
+    def test_callable_receives_only_declared_parameters(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        calls = []
+        skel = {"is_frozen": True}
+
+        def by_skel(skel):
+            calls.append(skel)
+            return self._frozen_level(skel)
+
+        def by_bone(bone):
+            calls.append(bone)
+            return RelationalUpdateLevel.Always
+
+        def by_all(name, bone, skel):
+            calls.append((name, bone, skel))
+            return RelationalUpdateLevel.Always
+
+        bone = RelationalBone(kind="dest_kind", update_level=by_skel)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.OnValueAssignment)
+        self.assertEqual(calls, [skel])
+
+        bone = RelationalBone(kind="dest_kind", update_level=by_bone)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.Always)
+        self.assertIs(calls[-1], bone)
+
+        bone = RelationalBone(kind="dest_kind", update_level=by_all)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.Always)
+        self.assertEqual(calls[-1], ("relation", bone, skel))
+
+        bone = RelationalBone(kind="dest_kind", update_level=lambda: RelationalUpdateLevel.OnRebuildSearchIndex)
+        self.assertIs(bone.get_update_level(skel, "relation"), RelationalUpdateLevel.OnRebuildSearchIndex)
+
+    def test_invalid_level_is_rejected(self):
+        from viur.core.bones import RelationalBone
+
+        with self.assertRaises(TypeError):
+            RelationalBone(kind="dest_kind", update_level="always")
+
+    def test_deprecated_int_level_is_converted(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        with self.assertWarns(DeprecationWarning):
+            bone = RelationalBone(kind="dest_kind", update_level=2)
+        self.assertIs(bone.update_level, RelationalUpdateLevel.OnValueAssignment)
+
+    def test_deprecated_parameter_name(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        with self.assertWarns(DeprecationWarning):
+            bone = RelationalBone(kind="dest_kind", updateLevel=RelationalUpdateLevel.OnValueAssignment)
+        self.assertIs(bone.update_level, RelationalUpdateLevel.OnValueAssignment)
+
+    def test_deprecated_attribute(self):
+        from viur.core.bones import RelationalBone
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        bone = RelationalBone(kind="dest_kind")
+        with self.assertWarns(DeprecationWarning):
+            self.assertIs(bone.updateLevel, RelationalUpdateLevel.Always)
+        with self.assertWarns(DeprecationWarning):
+            bone.updateLevel = RelationalUpdateLevel.OnValueAssignment
+        self.assertIs(bone.update_level, RelationalUpdateLevel.OnValueAssignment)
+
+    def test_relations_are_written_with_the_level_of_the_skeleton(self):
+        """The level a callable decides is what ``update_relations`` filters on later."""
+        from viur.core import db
+        from viur.core.bones import RelationalBone
+        from viur.core.bones import relational
+        from viur.core.bones.relational import RelationalUpdateLevel
+
+        bone = RelationalBone(kind="dest_kind", update_level=self._frozen_level)
+        bone._ref_keys = {"key", "name"}
+        key = db.Key("src_kind", 1)
+        ref = mock.MagicMock()
+        ref.__getitem__.side_effect = {"key": db.Key("dest_kind", 2)}.__getitem__
+        ref.serialize.return_value = db.Entity(db.Key("dest_kind", 2))
+
+        for is_frozen, expected in ((False, RelationalUpdateLevel.Always),
+                                    (True, RelationalUpdateLevel.OnValueAssignment)):
+            skel = mock.MagicMock()
+            skel.__getitem__.side_effect = {"relation": {"dest": ref, "rel": None}, "is_frozen": is_frozen}.__getitem__
+            skel.dbEntity = None
+
+            query = mock.MagicMock()
+            query.filter.return_value = query
+            query.iter.return_value = []
+
+            with mock.patch.object(relational.db, "Query", return_value=query), \
+                    mock.patch.object(relational.db, "put") as put:
+                bone.postSavedHandler(skel, "relation", key)
+
+            (entities,), _ = put.call_args
+            self.assertEqual([e["viur_relational_updateLevel"] for e in entities], [expected.value])
+
+    def test_refresh_skips_a_skeleton_whose_level_is_on_value_assignment(self):
+        from viur.core.bones import RelationalBone
+
+        bone = RelationalBone(kind="dest_kind", update_level=self._frozen_level)
+
+        for is_frozen, refreshed in ((False, True), (True, False)):
+            skel = {"relation": {"dest": None, "rel": None}, "is_frozen": is_frozen}
+            with mock.patch.object(bone, "iter_bone_value", return_value=[]) as iter_bone_value:
+                bone.refresh(skel, "relation")
+            self.assertEqual(iter_bone_value.called, refreshed)
