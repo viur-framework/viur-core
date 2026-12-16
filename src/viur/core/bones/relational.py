@@ -3,6 +3,7 @@ This module contains the RelationalBone to create and manage relationships betwe
 and enums to parameterize it.
 """
 import enum
+import inspect
 import json
 import logging
 import time
@@ -105,10 +106,13 @@ class RelationalBone(BaseBone):
                 The current language used by the frontend in ISO2 code (eg. "de"). This will be always set, even if
                 the project did not enable the multi-language feature.
 
-    :param updateLevel:
+    :param update_level:
         Indicates how ViUR should keep the values copied from the referenced entity into our
         entity up to date. If this bone is indexed, it's recommended to leave this set to
         RelationalUpdateLevel.Always, as filtering/sorting by this bone will produce stale results.
+
+        Instead of a static value, a callable can be given that determines the update level per
+        skeleton, see :meth:`get_update_level`. Formerly ``updateLevel``, which is deprecated.
 
             :param RelationalUpdateLevel.Always:
 
@@ -162,7 +166,7 @@ class RelationalBone(BaseBone):
         module: t.Optional[str] = None,
         parentKeys: t.Optional[t.Iterable[str]] = {"name"},
         refKeys: t.Optional[t.Iterable[str]] = {"name"},
-        updateLevel: RelationalUpdateLevel = RelationalUpdateLevel.Always,
+        update_level: RelationalUpdateLevel | t.Callable[..., RelationalUpdateLevel] = RelationalUpdateLevel.Always,
         using: t.Optional["RelSkel"] = None,
         **kwargs
     ):
@@ -200,10 +204,13 @@ class RelationalBone(BaseBone):
                     The current language used by the frontend in ISO2 code (eg. "de"). This will be
                     always set, even if the project did not enable the multi-language feature.
 
-            :param updateLevel:
+            :param update_level:
                 Indicates how ViUR should keep the values copied from the referenced entity into our
                 entity up to date. If this bone is indexed, it's recommended to leave this set to
                 RelationalUpdateLevel.Always, as filtering/sorting by this bone will produce stale results.
+
+                Instead of a static value, a callable can be given that determines the update level per
+                skeleton, see :meth:`get_update_level`. Formerly ``updateLevel``, which is deprecated.
 
                     :param RelationalUpdateLevel.Always:
                         always update refkeys (old behavior). If the referenced entity is edited, ViUR will update this
@@ -243,6 +250,12 @@ class RelationalBone(BaseBone):
                         CascadeDeletion set, and B references C also with CascadeDeletion; if C gets deleted, both B and
                         A will be deleted as well.
         """
+        # fixme: Remove in viur-core >= 4
+        if "updateLevel" in kwargs:
+            warnings.warn("updateLevel parameter is deprecated, please use update_level",
+                          DeprecationWarning, stacklevel=2)
+            update_level = kwargs.pop("updateLevel")
+
         super().__init__(**kwargs)
         self.format = format
 
@@ -270,18 +283,21 @@ class RelationalBone(BaseBone):
         self.using = using
 
         # FIXME: Remove in VIUR4!!
-        if isinstance(updateLevel, int):
-            msg = f"parameter updateLevel={updateLevel} in RelationalBone is deprecated. " \
+        if isinstance(update_level, int):
+            msg = f"parameter update_level={update_level} in RelationalBone is deprecated. " \
                   f"Please use the RelationalUpdateLevel enum instead"
             logging.warning(msg, stacklevel=3)
             warnings.warn(msg, DeprecationWarning, stacklevel=3)
 
-            assert 0 <= updateLevel < 3
+            assert 0 <= update_level < 3
             for n in RelationalUpdateLevel:
-                if updateLevel == n.value:
-                    updateLevel = n
+                if update_level == n.value:
+                    update_level = n
 
-        self.updateLevel = updateLevel
+        if not (isinstance(update_level, RelationalUpdateLevel) or callable(update_level)):
+            raise TypeError(f"update_level must be a RelationalUpdateLevel or a callable. Got: {update_level!r}")
+
+        self.update_level = update_level
         self.consistency = consistency
 
         if getSystemInitialized():
@@ -289,6 +305,61 @@ class RelationalBone(BaseBone):
             self._refSkelCache = RefSkel.fromSkel(self.kind, *self.refKeys)
             self._skeletonInstanceClassRef = SkeletonInstance
             self._ref_keys = set(self._refSkelCache.__boneMap__.keys())
+
+    # fixme: Remove in viur-core >= 4
+    @property
+    def updateLevel(self) -> RelationalUpdateLevel | t.Callable[..., RelationalUpdateLevel]:
+        warnings.warn("updateLevel is deprecated, please use update_level", DeprecationWarning, stacklevel=2)
+        return self.update_level
+
+    @updateLevel.setter
+    def updateLevel(self, value: RelationalUpdateLevel | t.Callable[..., RelationalUpdateLevel]) -> None:
+        warnings.warn("updateLevel is deprecated, please use update_level", DeprecationWarning, stacklevel=2)
+        self.update_level = value
+
+    def get_update_level(self, skel: "SkeletonInstance") -> RelationalUpdateLevel:
+        """
+        Returns the update level that applies to the relations of the given skeleton.
+
+        :attr:`update_level` is either a static :class:`RelationalUpdateLevel`, or a callable
+        determining it per skeleton. Like ``Compute.fn``, the callable receives only the
+        parameters it declares:
+
+            - skel: The skeleton the relations belong to.
+            - bone: This bone.
+
+        It is evaluated whenever the relations of the skeleton are written, and on every
+        :meth:`refresh`. ``update_relations`` only refreshes skeletons whose relations were
+        written with ``RelationalUpdateLevel.Always``, so a callable can, for example, stop
+        updating the copied values once the skeleton is completed:
+
+        .. code-block:: python
+
+            address = RelationalBone(
+                kind="address",
+                refKeys={"*"},
+                update_level=lambda skel: (
+                    RelationalUpdateLevel.OnValueAssignment if skel["is_ordered"]
+                    else RelationalUpdateLevel.Always
+                ),
+            )
+
+        :param skel: The skeleton the relations belong to.
+        :return: The update level for the relations of ``skel``.
+        """
+        if not callable(self.update_level):
+            return self.update_level
+
+        parameters = inspect.signature(self.update_level).parameters
+        args = {}
+
+        if "skel" in parameters:
+            args["skel"] = skel
+
+        if "bone" in parameters:
+            args["bone"] = self
+
+        return self.update_level(**args)
 
     def setSystemInitialized(self):
         """
@@ -501,6 +572,7 @@ class RelationalBone(BaseBone):
         """
         viur_src_kind = key.kind
         viur_src_property = boneName
+        update_level = self.get_update_level(skel)
 
         # Hack for RelationalBones in containers (like RecordBones)
         if "." in boneName:
@@ -549,7 +621,7 @@ class RelationalBone(BaseBone):
             entity["viur_src_property"] = viur_src_property
             entity["viur_dest_kind"] = self.kind
             entity["viur_delayed_update_tag"] = now
-            entity["viur_relational_updateLevel"] = self.updateLevel.value
+            entity["viur_relational_updateLevel"] = update_level.value
             entity["viur_relational_consistency"] = self.consistency.value
             # Store expanded bone names, not raw refKeys patterns.
             # refKeys may contain fnmatch wildcards (e.g. "delivery_time_*" matching
@@ -1062,7 +1134,7 @@ class RelationalBone(BaseBone):
         :param SkeletonInstance skel: The skeleton containing the bone to be refreshed.
         :param str boneName: The name of the bone to be refreshed.
         """
-        if not skel[name] or self.updateLevel == RelationalUpdateLevel.OnValueAssignment:
+        if not skel[name] or self.get_update_level(skel) == RelationalUpdateLevel.OnValueAssignment:
             return
 
         for _, _, value in self.iter_bone_value(skel, name):
