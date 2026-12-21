@@ -2,12 +2,13 @@
 
 This file documents any relevant changes done to ViUR-core since version 3.
 
-## [3.9.8.rc1]
+## [3.9.8]
 
 - build: Ask for the version in scripts/release.sh
 - feat(db): `db.put()` with `create` and `update` for insert and update (#1849)
 - feat: `@force_post(params=...)` to accept parameters only in the body (#1855)
 - fix: Answer a query string with invalid UTF-8 with 400 instead of 500 (#1851)
+- fix: Count only failed attempts of the second factor (#1859)
 - fix: Don't persist a lifetime-computed value of an entity that is not written yet (#1852)
 - fix: Keep encoded characters in redirect URLs (#1846)
 - fix: `LoginKey.login()` calls removed `render.loginSucceeded()` (#1847)
