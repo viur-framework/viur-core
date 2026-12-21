@@ -2,6 +2,22 @@
 
 This file documents any relevant changes done to ViUR-core since version 3.
 
+## [3.9.8.rc1]
+
+- build: Ask for the version in scripts/release.sh
+- feat(db): `db.put()` with `create` and `update` for insert and update (#1849)
+- feat: `@force_post(params=...)` to accept parameters only in the body (#1855)
+- fix: Answer a query string with invalid UTF-8 with 400 instead of 500 (#1851)
+- fix: Don't persist a lifetime-computed value of an entity that is not written yet (#1852)
+- fix: Keep encoded characters in redirect URLs (#1846)
+- fix: `LoginKey.login()` calls removed `render.loginSucceeded()` (#1847)
+- fix: Percent-encode and limit the `x-viur-error` header (#1854)
+- fix(router): Answer CORS preflight requests for `@force_post` methods (#1850)
+- fix: Security fixes for the User module, sessions and history
+- fix(skeleton): keep blocking errors in `BaseSkeleton.fromClient` (#1829)
+- fix: `TimeBasedOTP.updateTimeDrift` calls the undefined `_get_otptoken()` (#1853)
+- test(db): remove the `__key__ IN` guard obsolete with google-cloud-datastore 2.27.2 (#1848)
+
 ## [3.9.7]
 
 - build: scripts/release.sh for minor release management
