@@ -2,6 +2,7 @@ import datetime
 import logging
 import time
 import typing as t
+import warnings
 
 from viur.core import current, db, tasks, utils
 from viur.core.config import conf  # this import has to stay alone due partial import
@@ -64,6 +65,7 @@ class Session(db.Entity):
         self.cookie_key = None
         self.static_security_key = None
         self.loaded = False
+        self.stored = False  # The session exists in the database, see save()
 
     def load(self):
         """
@@ -82,6 +84,7 @@ class Session(db.Entity):
                     return False
 
                 self.loaded = True
+                self.stored = True
                 self.cookie_key = cookie_key
 
                 super().clear()
@@ -127,7 +130,21 @@ class Session(db.Entity):
         dbSession["user"] = str(user_key)  # allow filtering for users
         dbSession.exclude_from_indexes = {"data"}
 
-        db.put(dbSession)
+        if self.stored:
+            # A stored session is only updated, never created again: it may have been deleted meanwhile (logout
+            # elsewhere, password change, kick), and writing it back would revive it. put(create=False) does this in
+            # one atomic write; a transaction around get and put conflicted with every concurrent request of the same
+            # session and waited a second before retrying.
+            try:
+                db.put(dbSession, create=False)
+            except db.NotFound:
+                logging.info("The session was deleted during this request, it is not saved again")
+                # Remove the cookie of the deleted session from the browser, and its security keys
+                self.clear()
+                return
+        else:
+            db.put(dbSession)
+            self.stored = True
 
         # Provide Set-Cookie header entry with configured properties
         current_request.response.headerlist.append(
@@ -247,6 +264,7 @@ class Session(db.Entity):
         current.request.get().response.unset_cookie(self.cookie_name, strict=False)
 
         self.loaded = False
+        self.stored = False
         self.cookie_key = None
         super().clear()
 
@@ -286,22 +304,30 @@ class DeleteSessionsIter(DeleteEntitiesIter):
         Session.dispatch_on_delete(entry)
 
 
-@tasks.CallDeferred
-def killSessionByUser(user: t.Optional[t.Union[str, "db.Key", None]] = None):
+def kick_user(user: t.Optional[t.Union[str, "db.Key", None]] = None, *, keep: t.Optional[str] = None):
     """
         Invalidates all active sessions for the given *user*.
 
         This means that this user is instantly logged out.
         If no user is given, it tries to invalidate **all** active sessions.
 
-        Use "__guest__" to kill all sessions not associated with a user.
+        Use "__guest__" to kill all sessions not associated with a user; as these can be many, they are deleted in
+        a deferred task.
 
         :param user: UserID, "__guest__" or None.
+        :param keep: The cookie key of a session to keep, e.g. the one of the current request.
     """
     logging.info(f"Invalidating all sessions for {user=}")
 
     query = db.Query(Session.kindName).filter("user =", str(user))
-    DeleteSessionsIter.startIterOnQuery(query)
+    if user == Session.GUEST_USER:
+        DeleteSessionsIter.startIterOnQuery(query)
+        return
+
+    for entry in query.iter():
+        if entry.key.id_or_name != keep:
+            db.delete(entry.key)
+            Session.dispatch_on_delete(entry)
 
 
 def update_session_user(user_key: "db.Key"):
@@ -340,3 +366,22 @@ def start_clear_sessions():
     query = db.Query(Session.kindName).filter(
         "lastseen <", time.time() - (conf.user.session_life_time.total_seconds() + 300))
     DeleteSessionsIter.startIterOnQuery(query)
+
+
+# DEPRECATED ATTRIBUTES HANDLING
+########################################################################################################################
+# FIXME VIUR4: THIS DEPRECATED FALLBACK FOR `killSessionByUser` WILL BE REMOVED WITH VIUR4!
+########################################################################################################################
+__SESSION_NAME_REPLACEMENT = {
+    "killSessionByUser": ("session.kick_user", kick_user),
+}
+
+
+def __getattr__(attr):
+    if replace := __SESSION_NAME_REPLACEMENT.get(attr):
+        msg = f"Use of `session.{attr}` is deprecated; Use `{replace[0]}` instead!"
+        warnings.warn(msg, DeprecationWarning, stacklevel=3)
+        logging.warning(msg, stacklevel=3)
+        return replace[1]
+
+    return super(__import__(__name__).__class__).__getattribute__(attr)

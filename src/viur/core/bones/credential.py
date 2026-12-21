@@ -75,3 +75,12 @@ class CredentialBone(StringBone):
             return value, None
 
         return self.getEmptyValue(), [ReadFromClientError(ReadFromClientErrorSeverity.Invalid, err)]
+
+    def _atomic_dump(self, value):
+        """
+        Never dump the secret.
+
+        A secret just set by the client is held in the skeleton until the request ends, and `dump()` feeds the
+        renderers and the history (Datastore and BigQuery), which must not carry it in clear text.
+        """
+        return ""

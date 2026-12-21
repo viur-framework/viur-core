@@ -1,4 +1,5 @@
 import abc
+import contextvars
 import datetime
 import enum
 import fnmatch
@@ -194,7 +195,21 @@ class UserSkel(skeleton.Skeleton):
 
             skel["access"] = list(access)
 
+        # Only root may make an account root, also through the access rights derived from its roles above. Without a
+        # current user (startup, tasks) this is not checked.
+        user_module = conf.main_app.vi.user
+        if (
+            current.user.get()
+            and not user_module.can_manage(skel)
+            and not ((stored := skel["key"] and db.get(skel["key"])) and user_module.is_root(stored))
+        ):
+            raise errors.Forbidden("Only root may grant root access")
+
         return super().write(skel, *args, **kwargs)
+
+
+_is_cloning: contextvars.ContextVar[bool] = contextvars.ContextVar("user-cloning", default=False)
+"""Set while User.clone runs, so that canEdit can tell a clone from an edit."""
 
 
 class UserAuthentication(Module, abc.ABC):
@@ -250,11 +265,25 @@ class UserPrimaryAuthentication(UserAuthentication, abc.ABC):
 
     def next_or_finish(self, skel: skeleton.SkeletonInstance):
         """
-        Hook that is called whenever a part of the authentication was successful.
-        It allows to perform further steps in custom authentications,
-        e.g. change a password after first login.
+        Hook that is called whenever the primary authentication was successful.
+
+        It runs **before** the second factor. Don't change the account here (e.g. a password change after the first
+        login), as the second factor is not checked yet; use :meth:`finish_authentication` for that.
         """
         return self._user_module.continueAuthenticationFlow(self, skel["key"])
+
+    def finish_authentication(self, skel: skeleton.SkeletonInstance):
+        """
+        Hook that is called once all factors of the authentication succeeded, right before the login.
+
+        This is the place for further steps that change the account, e.g. change a password after the first login.
+        The default completes the login. An override that renders such a step instead must complete the login later
+        with ``self._user_module.authenticateUser(skel["key"])`` and has to remember in the session itself that this
+        account has passed all factors.
+
+        :param skel: The UserSkel of the authenticated account.
+        """
+        return self._user_module.authenticateUser(skel["key"])
 
 
 class UserPassword(UserPrimaryAuthentication):
@@ -342,6 +371,7 @@ class UserPassword(UserPrimaryAuthentication):
 
     @exposed
     @force_ssl
+    @force_post(params=("name", "password"))
     @skey(allow_empty=True)
     def login(self, **kwargs):
         # Obtain a fresh login skel
@@ -514,6 +544,7 @@ class UserPassword(UserPrimaryAuthentication):
         # Update the password, save the user, reset his session and show the success-template
         user_skel["password"] = skel["password"]
         user_skel.write(update_relations=False)
+        self._user_module.revoke_account_access(user_skel)
 
         return self._user_module.render.render(
             "pwrecover_success",
@@ -738,6 +769,8 @@ class GoogleAccount(UserPrimaryAuthentication):
 class UserSecondFactorAuthentication(UserAuthentication, abc.ABC):
     """Abstract class for all second factors."""
     MAX_RETRY = 3
+    second_factor_rate_limit = RateLimit("user.secondfactor", MAX_RETRY, 15, "user")
+    """Attempts per account and 15 minutes, counted across all second factors and sessions."""
     second_factor_login_template = "user_login_secondfactor"
     """Template to enter the TOPT on login"""
 
@@ -758,6 +791,27 @@ class UserSecondFactorAuthentication(UserAuthentication, abc.ABC):
         self.action_url = f"{self.modulePath}/{self.ACTION_NAME}"
         self.add_url = f"{self.modulePath}/add"
         self.start_url = f"{self.modulePath}/start"
+
+    def _use_time_step(self, user_key: db.Key, bone_name: str, step: int) -> bool:
+        """
+        Stores *step*, the time step of a verified one-time code, in the bone *bone_name* of the account *user_key*.
+
+        A one-time code stays valid for its whole time window, so a code read from a screen could be used again.
+        Therefore, a code is only accepted once, and not after a newer one.
+
+        :returns: False when the account already used this or a newer time step, True otherwise.
+        """
+
+        def check(skel):
+            if (skel[bone_name] or 0) >= step:
+                raise AssertionError("This one-time code was already used")
+
+        try:
+            self._user_module.skel().patch({bone_name: step}, key=user_key, check=check, update_relations=False)
+        except AssertionError:
+            return False
+
+        return True
 
 
 class TimeBasedOTP(UserSecondFactorAuthentication):
@@ -821,6 +875,12 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
             },
         )
 
+        skel_cls.otp_last_step = NumericBone(
+            descr="OTP last used time step",
+            readOnly=True,
+            visible=False,
+        )
+
     def get_config(self, skel: skeleton.SkeletonInstance) -> OtpConfig | None:
         """
         Returns an instance of self.OtpConfig with a provided token configuration,
@@ -882,6 +942,7 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
 
     @exposed
     @force_ssl
+    @force_post(params="otptoken")
     @skey(allow_empty=True)
     def otp(self, *args, **kwargs):
         """
@@ -891,29 +952,38 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
         if not (otp_user_conf := session.get("_otp_user")):
             raise errors.PreconditionFailed("No OTP process started in this session")
 
-        # Check if maximum second factor verification attempts
-        if (attempts := otp_user_conf.get("attempts") or 0) > self.MAX_RETRY:
-            raise errors.Forbidden("Maximum amount of authentication retries exceeded")
-
         # Read the OTP token via the skeleton, to obtain a valid value
         skel = self.OtpSkel()
         if skel.fromClient(kwargs):
+            # Count the attempt before verifying it, so parallel requests cannot get around the limit
+            self.second_factor_rate_limit.decrementQuota(key=otp_user_conf["key"])
+            self.second_factor_rate_limit.assertQuotaIsAvailable(key=otp_user_conf["key"])
+
             # Verify the otptoken. If valid, this returns the current timedrift index for this hardware OTP.
+            for_time = utils.utcNow()
+            interval = otp_user_conf.get("interval") or 60
             res = self.verify(
                 otp=skel["otptoken"],
                 secret=otp_user_conf["secret"],
                 algorithm=otp_user_conf.get("algorithm") or "sha1",
-                interval=otp_user_conf.get("interval") or 60,
+                interval=interval,
                 timedrift=otp_user_conf.get("timedrift") or 0.0,
+                for_time=for_time,
                 valid_window=self.WINDOW_SIZE
             )
+
+            # A code that was already used is refused like a wrong one
+            if res is not None and not self._use_time_step(
+                db.key_helper(otp_user_conf["key"], self._user_module._resolveSkelCls().kindName),
+                "otp_last_step",
+                int(for_time.timestamp()) // interval + res,
+            ):
+                res = None
         else:
             res = None
 
         # Check if Token is invalid. Caution: 'if not verifyIndex' gets false positive for verifyIndex === 0!
         if res is None:
-            otp_user_conf["attempts"] = attempts + 1
-            session.markChanged()
             skel.errors = [ReadFromClientError(ReadFromClientErrorSeverity.Invalid, "Wrong OTP Token", ["otptoken"])]
             return self._user_module.render.edit(
                 skel,
@@ -1108,6 +1178,12 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
             },
         )
 
+        skel_cls.otp_app_last_step = NumericBone(
+            descr="OTP App last used time step",
+            readOnly=True,
+            visible=False,
+        )
+
     @classmethod
     def set_otp_app_secret(cls, otp_app_secret=None):
         """
@@ -1150,8 +1226,8 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
         return pyotp.random_base32()
 
     @classmethod
-    def verify_otp(cls, otp: str | int, secret: str) -> bool:
-        return pyotp.TOTP(secret).verify(otp)
+    def verify_otp(cls, otp: str | int, secret: str, for_time: datetime.datetime | None = None) -> bool:
+        return pyotp.TOTP(secret).verify(otp, for_time=for_time)
 
     @exposed
     def start(self):
@@ -1174,6 +1250,7 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
 
     @exposed
     @force_ssl
+    @force_post(params="otptoken")
     @skey
     def authenticator_otp(self, **kwargs):
         """
@@ -1182,12 +1259,8 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
         session = current.session.get()
         user_key = db.Key(self._user_module.kindName, session["possible_user_key"])
 
-        if not (otp_user_conf := session.get("_otp_user")):
+        if not session.get("_otp_user"):
             raise errors.PreconditionFailed("No OTP process started in this session")
-
-        # Check if maximum second factor verification attempts
-        if (attempts := otp_user_conf.get("attempts") or 0) > self.MAX_RETRY:
-            raise errors.Forbidden("Maximum amount of authentication retries exceeded")
 
         if not (user := db.get(user_key)):
             raise errors.NotFound()
@@ -1197,10 +1270,20 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
             raise errors.PreconditionFailed()
         otp_token = str(skel["otptoken"]).zfill(6)
 
-        if AuthenticatorOTP.verify_otp(otp=otp_token, secret=user["otp_app_secret"]):
+        # Count the attempt before verifying it, so parallel requests cannot get around the limit
+        self.second_factor_rate_limit.decrementQuota(key=user_key.id_or_name)
+        self.second_factor_rate_limit.assertQuotaIsAvailable(key=user_key.id_or_name)
+
+        for_time = utils.utcNow()
+        if (
+            AuthenticatorOTP.verify_otp(otp=otp_token, secret=user["otp_app_secret"], for_time=for_time)
+            # A code that was already used is refused like a wrong one
+            and self._use_time_step(
+                user_key, "otp_app_last_step", pyotp.TOTP(user["otp_app_secret"]).timecode(for_time)
+            )
+        ):
             return self._user_module.secondFactorSucceeded(self, user_key)
-        otp_user_conf["attempts"] = attempts + 1
-        session.markChanged()
+
         skel.errors = [ReadFromClientError(ReadFromClientErrorSeverity.Invalid, "Wrong OTP Token", ["otptoken"])]
         return self._user_module.render.edit(
             skel,
@@ -1363,6 +1446,13 @@ class User(List):
         "admin": "*",
     }
 
+    credential_bones: tuple[str, ...] = ("password", "otp_secret", "otp_app_secret")
+    """
+    Bones holding the credentials of an account. Only "root" may set them for another account.
+    Computed bones (``compute``) are written on every save without a change check, so they are not protected
+    and don't qualify as credential bones.
+    """
+
     def __init__(self, moduleName, modulePath):
         for provider in self.authenticationProviders:
             assert issubclass(provider, UserPrimaryAuthentication)
@@ -1396,7 +1486,7 @@ class User(List):
                         ),
                         "icon": "trash2-fill",
                         "action": "fetch",
-                        "url": "/vi/{{module}}/trigger/kick/{{key}}",
+                        "url": "/vi/{{module}}/trigger/kick/{{key}}?skey={{skey}}",
                         "confirm": i18n.translate(
                             key="viur.core.modules.user.customActions.kick.confirm",
                             defaultText="Do you really want to drop all sessions of the selected user from the system?",
@@ -1414,7 +1504,7 @@ class User(List):
                         ),
                         "icon": "file-person-fill",
                         "action": "fetch",
-                        "url": "/vi/{{module}}/trigger/takeover/{{key}}",
+                        "url": "/vi/{{module}}/trigger/takeover/{{key}}?skey={{skey}}",
                         "confirm": i18n.translate(
                             key="viur.core.modules.user.customActions.takeover.confirm",
                             defaultText="Do you really want to replace your current user session by a "
@@ -1466,6 +1556,10 @@ class User(List):
             skel["access"] = []
             skel.access.visible = False
 
+        if not self.is_admin(current.user.get()):
+            # Roles grant access rights, so only admins may set them; root access only root (see UserSkel.write).
+            skel.roles.readOnly = True
+
         if "password" in skel:
             # Unlock and require a password
             skel.password.required = True
@@ -1483,10 +1577,12 @@ class User(List):
             skel.password.visible = True
             skel.password.readOnly = False
 
-        lock = not self.is_admin(current.user.get())
+        cuser = current.user.get()
+        lock = not self.is_admin(cuser)
         skel.name.readOnly = lock
-        skel.access.readOnly = lock
         skel.status.readOnly = lock
+        # Roles grant access rights, so only admins may set them; root access only root (see UserSkel.write).
+        skel.access.readOnly = skel.roles.readOnly = lock
 
         return skel
 
@@ -1518,6 +1614,7 @@ class User(List):
 
         session = current.session.get()
         session["possible_user_key"] = user_key.id_or_name
+        session["_primary_provider"] = provider.moduleName  # for finish_authentication after the second factor
         session["_secondFactorStart"] = utils.utcNow()
         session.markChanged()
 
@@ -1541,7 +1638,7 @@ class User(List):
         elif len(second_factor_providers) == 1:
             if second_factor_providers[0] is None:
                 # We allow sign-in without a second factor
-                return self.authenticateUser(user_key)
+                return provider.finish_authentication(skel)
             # We have only one second factor we don't need the choice template
             return second_factor_providers[0].start(user_key)
 
@@ -1566,7 +1663,15 @@ class User(List):
         if utils.utcNow() - session["_secondFactorStart"] > self.secondFactorTimeWindow:
             raise errors.RequestTimeout()
 
-        return self.authenticateUser(user_key)
+        # Continue with the primary authentication of this login
+        if not (primary_name := session.get("_primary_provider")):
+            raise errors.PreconditionFailed("The login has to be started again.")
+
+        skel = self.skel()
+        if not skel.read(user_key):
+            raise errors.NotFound("User was not found.")
+
+        return getattr(self, primary_name).finish_authentication(skel)
 
     def is_active(self, skel: skeleton.SkeletonInstance) -> bool | None:
         """
@@ -1588,6 +1693,22 @@ class User(List):
 
         return None
 
+    def is_root(self, skel: skeleton.SkeletonInstance) -> bool | None:
+        """
+        Hookable check if a user is defined as "root".
+
+        This is the rank boundary of the user module: only root may manage root accounts (see :meth:`can_manage`) and
+        grant root access (see ``UserSkel.write``). Overriding it moves this boundary.
+
+        :param skel: The UserSkel of the user who should be checked for root privileges.
+        :returns: Returns True or False when the result is unambigous and the user is root or not. \
+            Returns None when the provided skel doesn't provide enough information for determination.
+        """
+        if skel and "access" in skel:
+            return "root" in (skel["access"] or ())
+
+        return None
+
     def is_admin(self, skel: skeleton.SkeletonInstance) -> bool | None:
         """
         Hookable check if a user is defined as "admin" and can edit or log into other users.
@@ -1597,10 +1718,7 @@ class User(List):
         :returns: Returns True or False when the result is unambigous and the user is admin or not. \
             Returns None when the provided skel doesn't provide enough information for determination.
         """
-        if skel and "access" in skel:
-            return "root" in skel["access"]
-
-        return None
+        return self.is_root(skel)
 
     def authenticateUser(self, key: db.Key, **kwargs):
         """
@@ -1808,6 +1926,8 @@ class User(List):
         return json.dumps(res)
 
     @exposed
+    @force_post
+    @skey
     def trigger(self, action: str, key: str):
         # Check for provided access right definition (equivalent to client-side check), fallback to root!
         access = self.adminInfo().get("customActions", {}).get(f"trigger_{action}", {}).get("access") or ()
@@ -1824,12 +1944,15 @@ class User(List):
         if not skel.read(key) and not (skel := skel.all().mergeExternalFilter({"name": key}).getSkel()):
             raise errors.NotFound("The provided user does not exist.")
 
+        if not self.can_manage(skel):
+            raise errors.Unauthorized()
+
         match action:
             case "takeover":
                 self.authenticateUser(skel["key"])
 
             case "kick":
-                session.killSessionByUser(skel["key"])
+                session.kick_user(skel["key"])
 
             case _:
                 raise errors.NotImplemented(f"Action {action!r} not implemented")
@@ -1875,13 +1998,16 @@ class User(List):
         When the receiving side is a browser or WebView the full ``Set-Cookie`` string can be
         forwarded to :meth:`apply_login_cookie` to let the framework activate the session.
 
+        Without *redirect_to*, requests with ``Sec-Fetch-Site: same-site`` or ``cross-site`` are refused with
+        ``403 Forbidden``, so another site cannot fetch the cookie. With *redirect_to*, the whitelist decides.
+
         :param redirect_to: Optional callback URL.  When provided the caller is redirected to
             that URL with two query parameters appended automatically:
 
             - ``cookie`` – URL-encoded ``Set-Cookie`` string (``name=value;flags…``).
             - ``app`` – the server's GCP project ID (``conf.instance.project_id``).
 
-            A ``?`` is appended if the URL does not already contain one.
+            They are added to the query of the URL, in front of a fragment.
             When omitted, the raw ``Set-Cookie`` string is returned as ``text/plain``
             (useful for debugging or direct API calls).
 
@@ -1900,21 +2026,24 @@ class User(List):
             Configure the whitelist in your project to include every legitimate
             callback origin (local scripts, internal tooling, etc.).
 
-        :raises errors.Forbidden: When *redirect_to* does not match any pattern in
-            :attr:`conf.user.redirect_whitelist`.
+        :raises errors.Forbidden: When *redirect_to* does not match any entry in
+            :attr:`conf.user.redirect_whitelist`, or when ``Sec-Fetch-Site`` does not allow the request.
         :raises errors.Redirect: Always raised when *redirect_to* is supplied and allowed.
         """
+        # Without redirect_to the cookie is returned in the response, which another site must not fetch. With
+        # redirect_to the whitelist decides: a link from another version of the app is "cross-site" (appspot.com is
+        # a public suffix) or "same-site" (custom domain), but has to work.
+        fetch_site = current.request.get().request.headers.get("Sec-Fetch-Site")
+        if not redirect_to and fetch_site not in (None, "none", "same-origin"):
+            raise errors.Forbidden("The App Login Flow cannot be started from this origin")
+
         if redirect_to:
             whitelist = utils.ensure_iterable(conf.user.redirect_whitelist)
             if not _is_redirect_allowed(redirect_to, whitelist):
                 raise errors.Forbidden(f"Redirect target is not whitelisted")
-            if "?" not in redirect_to:
-                redirect_to = f"{redirect_to}?"
-            raise errors.Redirect(
-                f"{redirect_to}"
-                f"&cookie={urllib.parse.quote_plus(self._get_cookie_for_app())}"
-                f"&app={conf.instance.project_id}"
-            )
+            url = urllib.parse.urlsplit(redirect_to)
+            query = urllib.parse.urlencode({"cookie": self._get_cookie_for_app(), "app": conf.instance.project_id})
+            raise errors.Redirect(url._replace(query=f"{url.query}&{query}" if url.query else query).geturl())
         current.request.get().response.headers["Content-Type"] = "text/plain"
         return self._get_cookie_for_app()
 
@@ -1956,13 +2085,19 @@ class User(List):
         return f"{Session.cookie_name}={cookie_key};{Session.build_flags()}"
 
     @exposed
-    def apply_login_cookie(self, cookie: str):
+    def apply_login_cookie(self, cookie: str = None, skey: str = None):
         """
         Redirect endpoint to load session from the given cookie.
 
         This is the second half of the *App Login Flow*.  A native app or WebView that received a
         ``Set-Cookie`` string from :meth:`get_cookie_for_app` (typically via a redirect URL
         parameter) calls this endpoint to activate the embedded session for its own HTTP context.
+
+        The session is only switched with a security key of the caller's current session, so a foreign site
+        cannot switch a browser into another account. Without *skey*, the given cookie is ignored: a security key
+        is created in the current session, and the flow is started again with it at
+        :attr:`conf.user.app_login_origin`, so the cookie comes from the browser's own login there.
+        A caller that appends a security key of its own session to ``redirect_to`` skips this round trip.
 
         The flow is:
 
@@ -1975,12 +2110,27 @@ class User(List):
 
         :param cookie: A raw ``Set-Cookie`` header value as produced by :meth:`_get_cookie_for_app`,
             e.g. ``viur_cookie_myproject=<key>;Path=/;HttpOnly;…``.
-        :raises errors.Redirect: On success – redirects to ``/``.
+        :param skey: A security key of the caller's current session.
+        :raises errors.Redirect: On success to ``/``; without *skey* to :meth:`get_cookie_for_app`.
+        :raises errors.PreconditionFailed: When *skey* is invalid.
         :raises errors.BadRequest: When the cookie string does not contain a recognisable session
             cookie (i.e. :attr:`Session.cookie_name` is absent after parsing).
         """
+        if not skey:
+            # Start the flow again with a security key of this session. The origin comes from the configuration,
+            # never from the request, as it receives this security key.
+            query = urllib.parse.urlencode({"skey": securitykey.create()})
+            redirect_to = f"{current.request.get().request.host_url}{self.modulePath}/apply_login_cookie?{query}"
+            origin = conf.user.app_login_origin or f"https://{conf.instance.project_id}.appspot.com"
+            query = urllib.parse.urlencode({"redirect_to": redirect_to})
+            raise errors.Redirect(f"{origin}{self.modulePath}/get_cookie_for_app?{query}")
+
+        # An invalid key is refused instead of starting again, which would loop without a session cookie
+        if not securitykey.validate(skey):
+            raise errors.PreconditionFailed()
+
         cookies = SimpleCookie()
-        cookies.load(cookie)
+        cookies.load(cookie or "")
         if Session.cookie_name in cookies:
             session_cookie = cookies[Session.cookie_name]
             current.session.get().reset()
@@ -1990,21 +2140,98 @@ class User(List):
         else:
             raise errors.BadRequest
 
+    def can_manage(self, skel: skeleton.SkeletonInstance) -> bool:
+        """
+        Checks if the current user may edit, delete, clone, take over or kick the account *skel*.
+
+        Root accounts can only be managed by root users, regardless of :meth:`is_admin`, which a project may extend
+        for the management of other users. Projects may override this to add ranks of their own.
+
+        Known limit: the account is checked as read before the change, outside the transactions that write or
+        delete it, so a concurrent promotion to root is not covered.
+
+        :param skel: The UserSkel of the account that is about to be managed.
+        """
+        # Move the check into the write/delete transactions once Skeleton.write / Skeleton.delete offer a hook there.
+        return not self.is_root(skel) or bool(self.is_root(current.user.get()))
+
+    def canEdit(self, skel: skeleton.SkeletonInstance) -> bool:
+        if not self.can_manage(skel) or not super().canEdit(skel):
+            return False
+
+        # Only admins may set the credentials of other accounts. Locked here, as editSkel is built before the account
+        # to be edited is known. The credentials of a clone stay open, as it creates a new account; this is told by
+        # the operation, not by the skeleton.
+        cuser = current.user.get()
+        if (
+            not self.is_admin(cuser)
+            and not (cuser and skel["key"] == cuser["key"])
+            and not _is_cloning.get()
+        ):
+            for name in self.credential_bones:
+                if name in skel:
+                    getattr(skel, name).readOnly = True
+
+        return True
+
+    @exposed
+    @force_ssl
+    @skey(allow_empty=True)
+    def clone(self, *args, **kwargs):
+        token = _is_cloning.set(True)
+        try:
+            return super().clone(*args, **kwargs)
+        finally:
+            _is_cloning.reset(token)
+
+    def canDelete(self, skel: skeleton.SkeletonInstance) -> bool:
+        return self.can_manage(skel) and super().canDelete(skel)
+
+    def onClone(self, skel: skeleton.SkeletonInstance, src_skel: skeleton.SkeletonInstance):
+        super().onClone(skel, src_skel=src_skel)
+
+        # Reading the source discarded the presets of addSkel, so the bones it locks get them again.
+        presets = self.addSkel()
+        for name in ("status", "access", "roles"):
+            if getattr(presets, name).readOnly:
+                skel[name] = presets[name]
+
     def onEdited(self, skel):
         super().onEdited(skel)
 
         # In case the user is set to inactive, kill all sessions
         if self.is_active(skel) is False:
-            session.killSessionByUser(skel["key"])
+            session.kick_user(skel["key"])
 
         # Otherwise, update the user entity cached in all the user's sessions
         else:
+            if skel.accessedValues.get("password"):
+                self.revoke_account_access(skel)
+
             session.update_session_user(skel["key"])
+
+    def revoke_account_access(self, skel: skeleton.SkeletonInstance) -> None:
+        """
+        Ends all sessions of the account *skel* except the current one and removes its open password recovery keys.
+        Called once its password has changed.
+        """
+        current_session = current.session.get()
+        session.kick_user(
+            skel["key"],
+            keep=current_session.cookie_key if current_session is not None else None,
+        )
+
+        # A password recovery key stays valid for 15 minutes. If someone obtained one, e.g. through a compromised
+        # mailbox, and the owner changes the password meanwhile, the still open key could be used to overwrite the
+        # password right away. Therefore, the open recovery keys of the account are deleted on a password change.
+        # They carry the "user_name" given as custom data to securitykey.create() in UserPassword.pwrecover.
+        query = db.Query(securitykey.SECURITYKEY_KINDNAME).filter("user_name =", skel["name"].lower())
+        db.delete(list(query.iter(keys_only=True)))
 
     def onDeleted(self, skel):
         super().onDeleted(skel)
         # Invalidate all sessions of that user
-        session.killSessionByUser(skel["key"])
+        session.kick_user(skel["key"])
 
 
 @tasks.StartupTask

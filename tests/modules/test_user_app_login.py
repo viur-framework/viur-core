@@ -7,6 +7,7 @@ Tests for the App Login Flow:
 import os
 import sys
 import unittest
+import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -39,6 +40,7 @@ def _setup_request_context():
     req = mock.MagicMock()
     req.request = mock.MagicMock()
     req.request.cookies = cookies
+    req.request.headers = {}  # a client without fetch metadata
     req.response = mock.MagicMock()
     req.response.headers = {}
     current.request.set(req)
@@ -408,6 +410,9 @@ class TestApplyLoginCookie(AppLoginTestCase):
         self.mock_session = mock.MagicMock()
         current.session.set(self.mock_session)
 
+        # A valid security key of the current session, see TestApplyLoginCookieSecurityKey
+        self.validate = self.enterContext(mock.patch("viur.core.securitykey.validate", return_value=True))
+
     def _valid_cookie(self):
         from viur.core.modules.user import User
         return User._get_cookie_for_app(_user_self())
@@ -417,7 +422,7 @@ class TestApplyLoginCookie(AppLoginTestCase):
         from viur.core import errors
 
         with self.assertRaises(errors.Redirect) as ctx:
-            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie())
+            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie(), skey="valid")
 
         self.assertEqual(ctx.exception.url, "/")
 
@@ -426,7 +431,7 @@ class TestApplyLoginCookie(AppLoginTestCase):
         from viur.core import errors
 
         try:
-            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie())
+            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie(), skey="valid")
         except errors.Redirect:
             pass
 
@@ -438,7 +443,7 @@ class TestApplyLoginCookie(AppLoginTestCase):
         from viur.core import errors
 
         try:
-            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie())
+            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie(), skey="valid")
         except errors.Redirect:
             pass
 
@@ -449,7 +454,7 @@ class TestApplyLoginCookie(AppLoginTestCase):
         from viur.core import errors
 
         try:
-            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie())
+            User.apply_login_cookie(_user_self(), cookie=self._valid_cookie(), skey="valid")
         except errors.Redirect:
             pass
 
@@ -460,14 +465,94 @@ class TestApplyLoginCookie(AppLoginTestCase):
         from viur.core import errors
 
         with self.assertRaises(errors.BadRequest):
-            User.apply_login_cookie(_user_self(), cookie="wrong_name=abc123;Path=/")
+            User.apply_login_cookie(_user_self(), cookie="wrong_name=abc123;Path=/", skey="valid")
 
     def test_empty_cookie_raises_bad_request(self):
         from viur.core.modules.user import User
         from viur.core import errors
 
         with self.assertRaises(errors.BadRequest):
-            User.apply_login_cookie(_user_self(), cookie="")
+            User.apply_login_cookie(_user_self(), cookie="", skey="valid")
+
+
+class TestApplyLoginCookieSecurityKey(AppLoginTestCase):
+    """apply_login_cookie: the session is only switched with a security key of the current session."""
+
+    def setUp(self):
+        super().setUp()
+        from viur.core import conf, current
+
+        self.addCleanup(setattr, conf.user, "app_login_origin", conf.user.app_login_origin)
+        self.mock_session = mock.MagicMock()
+        current.session.set(self.mock_session)
+        self.mock_req.request.host_url = "https://v1-dot-myapp.appspot.com"
+        self.create = self.enterContext(mock.patch("viur.core.securitykey.create", return_value="own-skey"))
+
+        self.user = _user_self()
+        self.user.modulePath = "/vi/user"
+
+    def _apply(self, **kwargs):
+        from viur.core import errors
+        from viur.core.modules.user import User
+
+        with self.assertRaises(errors.Redirect) as ctx:
+            User.apply_login_cookie(self.user, **kwargs)
+        return ctx.exception.url
+
+    def test_without_skey_the_flow_starts_again_at_the_origin(self):
+        from viur.core import conf
+        from viur.core.modules.user import User
+
+        url = self._apply(cookie=User._get_cookie_for_app(_user_self()))  # e.g. a cookie of another account
+
+        self.mock_session.reset.assert_not_called()
+        self.mock_session.load.assert_not_called()
+        expected = "https://v1-dot-myapp.appspot.com/vi/user/apply_login_cookie?skey=own-skey"
+        self.assertEqual(
+            url, f"https://{conf.instance.project_id}.appspot.com/vi/user/get_cookie_for_app?"
+                 + urllib.parse.urlencode({"redirect_to": expected})
+        )
+
+    def test_origin_comes_from_the_configuration(self):
+        from viur.core import conf
+
+        conf.user.app_login_origin = "https://www.example.com"
+        self.assertTrue(self._apply(cookie="x", app="attacker").startswith("https://www.example.com/vi/user/"))
+
+    def test_invalid_skey_is_refused(self):
+        from viur.core import errors
+        from viur.core.modules.user import User
+
+        with mock.patch("viur.core.securitykey.validate", return_value=False), \
+                self.assertRaises(errors.PreconditionFailed):
+            User.apply_login_cookie(self.user, cookie=User._get_cookie_for_app(_user_self()), skey="foreign")
+
+        self.mock_session.reset.assert_not_called()
+
+    def test_round_trip_switches_the_session(self):
+        from viur.core import conf, errors
+        from viur.core.modules.user import User
+        from viur.core.session import Session
+
+        conf.user.redirect_whitelist = ["https://*-dot-myapp.appspot.com/*"]
+
+        # 1. Called without skey, as by an existing link
+        url = urllib.parse.urlsplit(self._apply(cookie="ignored"))
+        redirect_to = urllib.parse.parse_qs(url.query)["redirect_to"][0]
+
+        # 2. get_cookie_for_app at the origin, where the user is logged in
+        with self.assertRaises(errors.Redirect) as ctx:
+            User.get_cookie_for_app(_user_self(), redirect_to=redirect_to)
+        params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(ctx.exception.url).query))
+        self.assertEqual(params["skey"], "own-skey")
+
+        # 3. Back at apply_login_cookie, with the security key of the own session
+        with mock.patch("viur.core.securitykey.validate", return_value=True) as validate:
+            self.assertEqual(self._apply(cookie=params["cookie"], skey=params["skey"]), "/")
+
+        validate.assert_called_once_with("own-skey")
+        self.mock_session.load.assert_called_once()
+        self.assertEqual(self.cookies[Session.cookie_name], params["cookie"].split(";")[0].split("=", 1)[1])
 
 
 if __name__ == "__main__":

@@ -70,9 +70,11 @@ class RateLimit(object):
         currentStep = int(secsinceMidnight / self.secondsPerStep)
         return key % currentStep
 
-    def decrementQuota(self) -> None:
+    def decrementQuota(self, *, key: t.Optional[db.Key | str] = None) -> None:
         """
         Removes one attempt from the pool of available Quota for that user/ip
+
+        :param key: Count for this key instead of the IP or the current user, e.g. an account not logged in yet.
         """
 
         def updateTxn(cacheKey: str) -> None:
@@ -85,15 +87,16 @@ class RateLimit(object):
             obj["expires"] = utils.utcNow() + timedelta(minutes=2 * self.minutes)
             db.put(obj)
 
-        lockKey = f"{self.resource}-{self._getEndpointKey()}-{self._getCurrentTimeKey()}"
+        lockKey = f"{self.resource}-{key or self._getEndpointKey()}-{self._getCurrentTimeKey()}"
         db.run_in_transaction(updateTxn, lockKey)
 
-    def isQuotaAvailable(self) -> bool:
+    def isQuotaAvailable(self, *, key: t.Optional[db.Key | str] = None) -> bool:
         """
         Checks if there's currently quota available for the current user/ip
+        :param key: Check the quota of this key instead of the IP or the current user, see decrementQuota.
         :return: True if there's quota available, False otherwise
         """
-        endPoint = self._getEndpointKey()
+        endPoint = key or self._getEndpointKey()
         currentDateTime = utils.utcNow()
         secSinceMidnight = (currentDateTime - currentDateTime.replace(hour=0, minute=0, second=0,
                                                                       microsecond=0)).total_seconds()
@@ -106,7 +109,7 @@ class RateLimit(object):
         tmpRes = db.get(cacheKeys)
         return sum([x["value"] for x in tmpRes if x and currentDateTime < x["expires"]]) <= self.maxRate
 
-    def assertQuotaIsAvailable(self, setRetryAfterHeader: bool = True) -> bool:
+    def assertQuotaIsAvailable(self, setRetryAfterHeader: bool = True, *, key: t.Optional[db.Key | str] = None) -> bool:
         """Assert quota is available.
 
         If not quota is available a :class:`viur.core.errors.TooManyRequests`
@@ -114,10 +117,11 @@ class RateLimit(object):
 
         :param setRetryAfterHeader: Set the Retry-After header on the
             current request response, if the quota is exceeded.
+        :param key: Check the quota of this key instead of the IP or the current user, see decrementQuota.
         :return: True if quota is available.
         :raises: :exc:`viur.core.errors.TooManyRequests`, if no quote is available.
         """
-        if self.isQuotaAvailable():
+        if self.isQuotaAvailable(key=key):
             return True
         if setRetryAfterHeader:
             current.request.get().response.headers["Retry-After"] = str(self.maxRate * 60)

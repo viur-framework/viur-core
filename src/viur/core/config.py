@@ -769,6 +769,13 @@ class User(ConfigType):
     e.g. ``("admin",)`` to restrict it to administrators. Users with ``root`` always pass.
     """
 
+    app_login_origin: t.Optional[str] = None
+    """Origin where users log in for the App Login Flow, e.g. ``https://www.example.com``.
+
+    :meth:`User.apply_login_cookie` called without a security key starts the flow again at
+    ``get_cookie_for_app`` of this origin. ``None`` means ``https://<project_id>.appspot.com``.
+    """
+
     redirect_whitelist: list[str] | t.Callable[[], list[str]] = (
         lambda _: [
             "http://localhost:*",
