@@ -956,7 +956,7 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
         skel = self.OtpSkel()
         if skel.fromClient(kwargs):
             # Count the attempt before verifying it, so parallel requests cannot get around the limit
-            self.second_factor_rate_limit.decrementQuota(key=otp_user_conf["key"])
+            attempt = self.second_factor_rate_limit.decrementQuota(key=otp_user_conf["key"])
             self.second_factor_rate_limit.assertQuotaIsAvailable(key=otp_user_conf["key"])
 
             # Verify the otptoken. If valid, this returns the current timedrift index for this hardware OTP.
@@ -997,6 +997,9 @@ class TimeBasedOTP(UserSecondFactorAuthentication):
                 },
                 tpl=self.second_factor_login_template
             )
+
+        # The code was accepted: give the attempt back, so only failed attempts count
+        self.second_factor_rate_limit.incrementQuota(attempt)
 
         # Remove otp user config from session
         user_key = db.key_helper(otp_user_conf["key"], self._user_module._resolveSkelCls().kindName)
@@ -1271,7 +1274,7 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
         otp_token = str(skel["otptoken"]).zfill(6)
 
         # Count the attempt before verifying it, so parallel requests cannot get around the limit
-        self.second_factor_rate_limit.decrementQuota(key=user_key.id_or_name)
+        attempt = self.second_factor_rate_limit.decrementQuota(key=user_key.id_or_name)
         self.second_factor_rate_limit.assertQuotaIsAvailable(key=user_key.id_or_name)
 
         for_time = utils.utcNow()
@@ -1282,6 +1285,8 @@ class AuthenticatorOTP(UserSecondFactorAuthentication):
                 user_key, "otp_app_last_step", pyotp.TOTP(user["otp_app_secret"]).timecode(for_time)
             )
         ):
+            # The code was accepted: give the attempt back, so only failed attempts count
+            self.second_factor_rate_limit.incrementQuota(attempt)
             return self._user_module.secondFactorSucceeded(self, user_key)
 
         skel.errors = [ReadFromClientError(ReadFromClientErrorSeverity.Invalid, "Wrong OTP Token", ["otptoken"])]

@@ -70,11 +70,12 @@ class RateLimit(object):
         currentStep = int(secsinceMidnight / self.secondsPerStep)
         return key % currentStep
 
-    def decrementQuota(self, *, key: t.Optional[db.Key | str] = None) -> None:
+    def decrementQuota(self, *, key: t.Optional[db.Key | str] = None) -> str:
         """
         Removes one attempt from the pool of available Quota for that user/ip
 
         :param key: Count for this key instead of the IP or the current user, e.g. an account not logged in yet.
+        :return: The counter of this attempt, to give it back with :meth:`incrementQuota`.
         """
 
         def updateTxn(cacheKey: str) -> None:
@@ -89,6 +90,25 @@ class RateLimit(object):
 
         lockKey = f"{self.resource}-{key or self._getEndpointKey()}-{self._getCurrentTimeKey()}"
         db.run_in_transaction(updateTxn, lockKey)
+        return lockKey
+
+    def incrementQuota(self, counter: str) -> None:
+        """
+        Gives an attempt removed by :meth:`decrementQuota` back to the pool of available Quota.
+
+        This allows to count an attempt before the action, so parallel requests cannot get around the limit, and to
+        give it back when the action succeeded, so only failed attempts count.
+
+        :param counter: The counter returned by :meth:`decrementQuota`; the attempt is given back to the same period,
+            even when the current one has changed meanwhile.
+        """
+
+        def updateTxn(cacheKey: str) -> None:
+            if (obj := db.get(db.Key(self.rateLimitKind, cacheKey))) and obj["value"] > 0:
+                obj["value"] -= 1
+                db.put(obj)
+
+        db.run_in_transaction(updateTxn, counter)
 
     def isQuotaAvailable(self, *, key: t.Optional[db.Key | str] = None) -> bool:
         """
@@ -124,10 +144,10 @@ class RateLimit(object):
         if self.isQuotaAvailable(key=key):
             return True
         if setRetryAfterHeader:
-            current.request.get().response.headers["Retry-After"] = str(self.maxRate * 60)
+            current.request.get().response.headers["Retry-After"] = str(self.minutes * 60)
 
         raise errors.TooManyRequests(
-            f"{self.steps} requests allowed per {self.maxRate} minute(s). Try again later."
+            f"{self.maxRate} requests allowed per {self.minutes} minute(s). Try again later."
         )
 
 

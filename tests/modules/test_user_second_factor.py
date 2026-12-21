@@ -111,6 +111,48 @@ class TestSecondFactorRateLimit(SecondFactorTestCase):
         self.rate_limit.assertQuotaIsAvailable.assert_called_once_with(key=1)
         verify.assert_not_called()
 
+    def _authenticator_otp(self, accepted: bool, unused: bool = True):
+        """Send a code to AuthenticatorOTP: *accepted* decides whether it is valid, *unused* whether it is new."""
+        from viur.core.modules import user as user_mod
+
+        provider, _ = self._factor(user_mod.AuthenticatorOTP)
+        self._session({"attempts": 0})
+        self.rate_limit.decrementQuota.return_value = "counter-of-this-attempt"
+        user = {"otp_app_secret": "JBSWY3DPEHPK3PXP" * 2}
+        with mock.patch.object(user_mod.db, "get", return_value=user), \
+                mock.patch.object(user_mod.AuthenticatorOTP, "verify_otp", return_value=accepted), \
+                mock.patch.object(user_mod.AuthenticatorOTP, "_use_time_step", return_value=unused):
+            user_mod.AuthenticatorOTP.authenticator_otp._func(provider, otptoken="123456")
+        return provider
+
+    def _time_based_otp(self, accepted: bool, unused: bool = True):
+        """Send a code to TimeBasedOTP: *accepted* decides whether it is valid, *unused* whether it is new."""
+        from viur.core.modules import user as user_mod
+
+        provider, _ = self._factor(user_mod.TimeBasedOTP)
+        self._session({"key": "1", "secret": "00" * 20, "timedrift": 0.0})
+        self.rate_limit.decrementQuota.return_value = "counter-of-this-attempt"
+        with mock.patch.object(user_mod.TimeBasedOTP, "verify", return_value=0 if accepted else None), \
+                mock.patch.object(user_mod.TimeBasedOTP, "_use_time_step", return_value=unused), \
+                mock.patch.object(user_mod.db, "key_helper", return_value="user-key"):
+            user_mod.TimeBasedOTP.otp._func(provider, otptoken="123456")
+        return provider
+
+    def test_accepted_code_gives_the_attempt_back(self):
+        for send in (self._authenticator_otp, self._time_based_otp):
+            with self.subTest(factor=send.__name__):
+                provider = send(accepted=True)
+                self.rate_limit.incrementQuota.assert_called_once_with("counter-of-this-attempt")
+                provider._user_module.secondFactorSucceeded.assert_called_once()
+
+    def test_wrong_or_used_code_keeps_the_attempt(self):
+        for send in (self._authenticator_otp, self._time_based_otp):
+            for accepted, unused in ((False, True), (True, False)):
+                with self.subTest(factor=send.__name__, accepted=accepted, unused=unused):
+                    provider = send(accepted=accepted, unused=unused)
+                    self.rate_limit.incrementQuota.assert_not_called()
+                    provider._user_module.secondFactorSucceeded.assert_not_called()
+
     def test_factors_share_the_limit(self):
         from viur.core.modules.user import AuthenticatorOTP, TimeBasedOTP
 
