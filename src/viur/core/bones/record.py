@@ -97,6 +97,22 @@ class RecordBone(BaseBone):
         """
         return True
 
+    def _single_value_from_setter(
+        self, value: t.Any, skel: "SkeletonInstance", bone_name: str, client_data: dict,
+    ) -> tuple[t.Any, list[ReadFromClientError] | None]:
+        """Accept a prepared ``using`` skeleton without re-reading it as client input."""
+        from viur.core.skeleton.instance import SkeletonInstance
+
+        if isinstance(value, SkeletonInstance):
+            if not issubclass(value.skeletonCls, self.using):
+                return None, [ReadFromClientError(
+                    ReadFromClientErrorSeverity.Invalid,
+                    f"Record value must be an instance of {self.using.__name__}",
+                )]
+            return value, value.errors
+
+        return super()._single_value_from_setter(value, skel, bone_name, client_data)
+
     def singleValueFromClient(self, value, skel, bone_name, client_data):
         usingSkel = self.using()
 
