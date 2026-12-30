@@ -283,3 +283,82 @@ class TestRecordBonePostSavedHandler(ViURTestCase):
         remaining = self._save(bone, [{"name": mock.MagicMock(type="str")}], ["link.00.name"] + self.FOREIGN)
 
         self.assertEqual(remaining, sorted(["link.00.name"] + self.FOREIGN))
+
+
+class TestRecordBoneSetBoneValue(ViURTestCase):
+    """Programmatically assigned record values must retain their prepared skeletons."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from viur.core.bones import RecordBone, StringBone
+        from viur.core.skeleton import RelSkel
+
+        class Record(RelSkel):
+            name = StringBone(required=True)
+            internal = StringBone(readOnly=True)
+
+        class OtherRecord(RelSkel):
+            name = StringBone()
+
+        class Parent(RelSkel):
+            single = RecordBone(using=Record, format="$(name)")
+            multiple = RecordBone(using=Record, format="$(name)", multiple=True)
+            localized = RecordBone(using=Record, format="$(name)", languages=["en", "de"])
+            localized_multiple = RecordBone(
+                using=Record, format="$(name)", multiple=True, languages=["en", "de"],
+            )
+
+        self.record = Record
+        self.other_record = OtherRecord
+        self.parent = Parent()
+
+    def _record(self, name):
+        value = self.record()
+        value["name"] = name
+        value["internal"] = "prepared internally"
+        return value
+
+    def test_set_single_skeleton(self):
+        value = self._record("one")
+        self.assertTrue(self.parent.setBoneValue("single", value))
+        self.assertIs(self.parent["single"], value)
+        self.assertEqual(self.parent["single"]["internal"], "prepared internally")
+
+    def test_replace_and_append_multiple_skeletons(self):
+        first, second = self._record("one"), self._record("two")
+        self.assertTrue(self.parent.setBoneValue("multiple", [first]))
+        self.assertTrue(self.parent.setBoneValue("multiple", second, append=True))
+        self.assertEqual(self.parent["multiple"], [first, second])
+        self.assertTrue(self.parent.setBoneValue("multiple", [second]))
+        self.assertEqual(self.parent["multiple"], [second])
+
+    def test_set_localized_skeleton(self):
+        first, second = self._record("one"), self._record("two")
+        self.assertTrue(self.parent.setBoneValue("localized", first, language="en"))
+        self.assertTrue(self.parent.setBoneValue("localized", second, language="de"))
+        self.assertEqual(self.parent["localized"], {"en": first, "de": second})
+
+    def test_append_localized_skeleton(self):
+        first, second = self._record("one"), self._record("two")
+        self.assertTrue(self.parent.setBoneValue("localized_multiple", [first], language="en"))
+        self.assertTrue(self.parent.setBoneValue("localized_multiple", second, append=True, language="de"))
+        self.assertTrue(self.parent.setBoneValue("localized_multiple", second, append=True, language="en"))
+        self.assertEqual(self.parent["localized_multiple"], {"en": [first, second], "de": [second]})
+
+    def test_incompatible_skeleton_does_not_replace_existing_value(self):
+        first = self._record("one")
+        other = self.other_record()
+        other["name"] = "other"
+        self.assertTrue(self.parent.setBoneValue("single", first))
+        self.assertFalse(self.parent.setBoneValue("single", other))
+        self.assertIs(self.parent["single"], first)
+        self.assertTrue(self.parent.setBoneValue("multiple", [first]))
+        self.assertFalse(self.parent.setBoneValue("multiple", [self._record("two"), other]))
+        self.assertEqual(self.parent["multiple"], [first])
+
+    def test_dict_input_still_parses_and_validates(self):
+        self.assertTrue(self.parent.setBoneValue("single", {"name": "from client"}))
+        value = self.parent["single"]
+        self.assertEqual(value["name"], "from client")
+        self.assertFalse(self.parent.setBoneValue("single", {}))
+        self.assertIs(self.parent["single"], value)

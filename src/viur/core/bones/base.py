@@ -1523,6 +1523,12 @@ class BaseBone(object):
             return
         valuesCache[boneName] = copy.deepcopy(otherSkel.valuesCache.get(boneName, None))
 
+    def _single_value_from_setter(
+        self, value: t.Any, skel: "SkeletonInstance", bone_name: str, client_data: dict,
+    ) -> tuple[t.Any, list[ReadFromClientError] | None]:
+        """Parse a single programmatic value, using client parsing by default."""
+        return self.singleValueFromClient(value, skel, bone_name, client_data)
+
     def setBoneValue(self,
                      skel: 'SkeletonInstance',
                      boneName: str,
@@ -1555,13 +1561,15 @@ class BaseBone(object):
             val = []
             errors = []
             for singleValue in value:
-                singleValue, singleError = self.singleValueFromClient(singleValue, skel, boneName, {boneName: value})
+                singleValue, singleError = self._single_value_from_setter(
+                    singleValue, skel, boneName, {boneName: value},
+                )
                 val.append(singleValue)
                 if singleError:
                     errors.extend(singleError)
         else:
             # set or append one value
-            val, errors = self.singleValueFromClient(value, skel, boneName, {boneName: value})
+            val, errors = self._single_value_from_setter(value, skel, boneName, {boneName: value})
 
         if errors:
             for e in errors:
